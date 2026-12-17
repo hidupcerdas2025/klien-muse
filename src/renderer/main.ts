@@ -27,6 +27,7 @@ import {
 } from "./capability-sync";
 import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
 import { applyEnglishDomPass, pickLocalizedReleaseNotes, translateZhToEn } from "./i18n-dom";
+import { applyIndonesianDomPass, translateEnToId } from "./i18n-id-dom";
 import { BRAND_LOGO_SVG, ICO } from "./icons";
 
 const api: MuseDesktopApi = createNativeMuseApi();
@@ -199,7 +200,8 @@ function applyDynamicAvatarAccent(): void {
 }
 
 function bi(zh: string, en: string): string {
-  return resolveLang(languagePref) === "en-US" ? en : zh;
+  // id-ID takes the English string; the Indonesian DOM pass localizes it.
+  return resolveLang(languagePref) === "zh-CN" ? zh : en;
 }
 
 function saveSharedCapabilities(): void {
@@ -519,7 +521,13 @@ function esc(s: unknown): string {
 }
 
 function showToast(text: string, isError = false): void {
-  const displayText = resolveLang(languagePref) === "en-US" ? translateZhToEn(text) : text;
+  const resolvedToastLang = resolveLang(languagePref);
+  const displayText =
+    resolvedToastLang === "zh-CN"
+      ? text
+      : resolvedToastLang === "id-ID"
+        ? translateEnToId(translateZhToEn(text))
+        : translateZhToEn(text);
   localToast = { text: displayText, isError };
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -763,7 +771,7 @@ function renderTopBar(): string {
         <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Mobile Relay running") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Mobile Relay Pairing")}">${ICO.phone}</button>
         <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="加密备份与 WebDAV 同步">${ICO.sync}</button>
         <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="偏好设置与检查更新">${ICO.settings}</button>
-        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : "中"}</button>
+        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : resolveLang(languagePref) === "en-US" ? "Ganti ke Bahasa Indonesia" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : resolveLang(languagePref) === "en-US" ? "ID" : "中"}</button>
         <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="切换深浅色主题">${isDark ? ICO.sun : ICO.moon}</button>
         <div class="top-divider"></div>
         ${primaryCta}
@@ -2006,6 +2014,7 @@ function renderSettingsStage(): string {
                 <option value="auto" ${languagePref === "auto" ? "selected" : ""}>${t("settingsLangAuto", languagePref)}</option>
                 <option value="zh-CN" ${languagePref === "zh-CN" ? "selected" : ""}>简体中文</option>
                 <option value="en-US" ${languagePref === "en-US" ? "selected" : ""}>English</option>
+                <option value="id-ID" ${languagePref === "id-ID" ? "selected" : ""}>Bahasa Indonesia</option>
               </select>
             </div>
             <div class="toggle-row">
@@ -3115,6 +3124,8 @@ function render(): void {
   modalNeedsAnim = false;
   if (resolvedLang === "en-US") {
     applyEnglishDomPass(root);
+  } else if (resolvedLang === "id-ID") {
+    applyIndonesianDomPass(root);
   }
 
   bindEvents();
@@ -3193,7 +3204,8 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
-    const next: LanguageMode = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+    const curLang = resolveLang(languagePref);
+    const next: LanguageMode = curLang === "zh-CN" ? "en-US" : curLang === "en-US" ? "id-ID" : "zh-CN";
     languagePref = next;
     saveLanguagePref(next);
     render();
@@ -3414,7 +3426,8 @@ function bindEvents(): void {
           const isDark = document.documentElement.dataset.theme === "dark";
           await runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
         } else if (act === "lang") {
-          languagePref = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+          const curCmdLang = resolveLang(languagePref);
+          languagePref = curCmdLang === "zh-CN" ? "en-US" : curCmdLang === "en-US" ? "id-ID" : "zh-CN";
           saveLanguagePref(languagePref);
           render();
         } else if (act === "lock") {
