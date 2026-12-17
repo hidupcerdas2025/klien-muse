@@ -7,7 +7,13 @@ export type ResolvedLang = "zh-CN" | "en-US" | "id-ID";
 export function loadLanguagePref(): LanguageMode {
   try {
     const raw = localStorage.getItem(LANG_STORAGE_KEY);
-    if (raw === "zh-CN" || raw === "en-US" || raw === "id-ID" || raw === "auto") return raw;
+    // Chinese is hidden as a selectable language (English + Indonesian
+    // only); migrate a stored zh-CN preference to English.
+    if (raw === "zh-CN") {
+      saveLanguagePref("en-US");
+      return "en-US";
+    }
+    if (raw === "en-US" || raw === "id-ID" || raw === "auto") return raw;
   } catch {
     // ignore
   }
@@ -24,11 +30,13 @@ export function saveLanguagePref(mode: LanguageMode): void {
 
 export function resolveLang(pref?: LanguageMode): ResolvedLang {
   const mode = pref ?? loadLanguagePref();
-  if (mode === "zh-CN" || mode === "en-US" || mode === "id-ID") return mode;
-  const nav = (typeof navigator !== "undefined" ? navigator.language : "zh-CN") || "zh-CN";
+  if (mode === "en-US" || mode === "id-ID") return mode;
+  if (mode === "zh-CN") return "en-US";
+  const nav = (typeof navigator !== "undefined" ? navigator.language : "en-US") || "en-US";
   const lower = nav.toLowerCase();
   if (lower.startsWith("id")) return "id-ID";
-  return lower.startsWith("zh") ? "zh-CN" : "en-US";
+  // Auto never resolves to Chinese; a Chinese system falls back to English.
+  return "en-US";
 }
 
 const DICT = {
