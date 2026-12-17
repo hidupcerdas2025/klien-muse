@@ -204,6 +204,13 @@ function bi(zh: string, en: string): string {
   return resolveLang(languagePref) === "zh-CN" ? zh : en;
 }
 
+function tri(zh: string, en: string, id: string): string {
+  // For native dialogs (confirm/alert) that the DOM i18n passes cannot reach:
+  // pick the string for the active language directly.
+  const lang = resolveLang(languagePref);
+  return lang === "zh-CN" ? zh : lang === "id-ID" ? id : en;
+}
+
 function saveSharedCapabilities(): void {
   try {
     localStorage.setItem(CAP_STORAGE_KEY, JSON.stringify(sharedCapabilities));
@@ -1301,7 +1308,7 @@ function renderAccountsStage(): string {
             .join("")}
           <button class="prompt-pill manage" id="btn-manage-prompts" title="管理自定义常用指令">${ICO.plus} 管理</button>
         </div>
-        <select class="select prompt-skill-select" id="quick-inject-skill">
+        <select class="select prompt-skill-select" id="quick-inject-skill" title="${tri("快捷注入 Skill…", "Inject Skill…", "Suntik Skill…")}">
           <option value="">快捷注入 Skill…</option>
           ${skillOptions}
         </select>
@@ -3557,14 +3564,14 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-clear-account]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定清理该账号隔离容器内的所有登录态并重新登录？")) return;
+      if (!confirm(tri("确定清理该账号隔离容器内的所有登录态并重新登录？", "Clear all login state in this account's isolated container and log in again?", "Bersihkan semua status login di kontainer terisolasi akun ini dan login ulang?"))) return;
       void runAction(() => api.clearAccountSession(el.dataset.clearAccount!));
     };
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-account]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该账号及其隔离容器数据？")) return;
+      if (!confirm(tri("确定删除该账号及其隔离容器数据？", "Delete this account and its isolated container data?", "Hapus akun ini beserta data kontainer terisolasinya?"))) return;
       void runAction(() => api.deleteAccount(el.dataset.deleteAccount!));
     };
   });
@@ -3688,7 +3695,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-group]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该群聊？")) return;
+      if (!confirm(tri("确定删除该群聊？", "Delete this group chat?", "Hapus obrolan grup ini?"))) return;
       void runAction(() => api.deleteGroupChat(el.dataset.deleteGroup!));
     };
   });
@@ -3716,7 +3723,7 @@ function bindEvents(): void {
   document.getElementById("btn-group-new-topic")?.addEventListener("click", () => {
     const g = getActiveGroup();
     if (!g) return;
-    const keep = confirm("开启新话题：点击「确定」保留共享上下文，点击「取消」同时清空共享上下文。");
+    const keep = confirm(tri("开启新话题：点击「确定」保留共享上下文，点击「取消」同时清空共享上下文。", "Start a new topic: click OK to keep the shared context, or Cancel to also clear the shared context.", "Mulai topik baru: klik OK untuk mempertahankan konteks bersama, atau Batal untuk sekalian menghapus konteks bersama."));
     void runAction(() => api.startGroupNewTopic(g.id, keep));
   });
 
@@ -4025,7 +4032,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-skill]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定删除该 Skill？")) return;
+      if (!confirm(tri("确定删除该 Skill？", "Delete this Skill?", "Hapus Skill ini?"))) return;
       void runAction(() => api.deleteSkill(el.dataset.deleteSkill!));
     };
   });
@@ -4059,7 +4066,7 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-delete-plugin]").forEach((el) => {
     el.onclick = () => {
-      if (!confirm("确定卸载该自定义插件及其附带技能？")) return;
+      if (!confirm(tri("确定卸载该自定义插件及其附带技能？", "Uninstall this custom plugin and its bundled skills?", "Copot plugin kustom ini beserta skill bawaannya?"))) return;
       void runAction(() => api.deletePlugin(el.dataset.deletePlugin!));
     };
   });
@@ -4316,7 +4323,7 @@ function bindEvents(): void {
       }
     });
     document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", () => {
-      if (!confirm("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。")) return;
+      if (!confirm(tri("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。", "Reset the pairing key? The old QR code and paired phones will be disconnected immediately and must scan again.", "Reset kunci pairing? QR lama dan HP yang sudah terpasang akan langsung terputus dan harus memindai ulang."))) return;
       void runAction(() => api.resetRelaySecrets());
     });
   }
