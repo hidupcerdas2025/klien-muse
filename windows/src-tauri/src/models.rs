@@ -818,11 +818,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
   vec![
     SkillRecord {
       id: "skill-research-brief".into(),
-      name: "深度调研简报".into(),
+      name: "Ringkasan Riset Mendalam".into(),
       slug: "research-brief".into(),
-      description: "先给结论，再按事实、数据来源、竞品对比、风险与建议分节输出。".into(),
-      category: "调研分析".into(),
-      content: "# 深度调研简报规范\n- 开篇先给出 3 句以内的核心结论。\n- 区分【已核实事实】与【合理推断】，关键结论标注来源或依据。\n- 至少列出 2 条反面观点或潜在风险。\n- 结尾附带可执行的下一步行动清单。".into(),
+      description: "Kesimpulan dulu, lalu keluaran per bagian: fakta, sumber data, perbandingan kompetitor, risiko, dan saran.".into(),
+      category: "Riset & Analisis".into(),
+      content: "# Standar Ringkasan Riset Mendalam\n- Awali dengan kesimpulan inti maksimal 3 kalimat.\n- Bedakan [fakta terverifikasi] dan [inferensi wajar]; kesimpulan kunci sertakan sumber atau dasarnya.\n- Sebutkan minimal 2 pandangan berlawanan atau risiko potensial.\n- Akhiri dengan daftar langkah berikutnya yang bisa dijalankan.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -831,11 +831,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
     },
     SkillRecord {
       id: "skill-code-reviewer".into(),
-      name: "严格代码评审".into(),
+      name: "Tinjauan Kode Ketat".into(),
       slug: "code-reviewer".into(),
-      description: "按 P0/P1/P2 优先级定位安全漏洞、并发竞态与边界缺陷并给出最小修复补丁。".into(),
-      category: "研发工程".into(),
-      content: "# 严格代码评审清单\n- 按 P0（阻断/安全）、P1（逻辑缺陷/性能）、P2（可维护性）分级。\n- 重点核查空值边界、并发锁、鉴权越权、错误吞没与资源泄漏。\n- 每条问题给出具体代码位置与最小可行修复方案。".into(),
+      description: "Menemukan celah keamanan, race condition konkurensi, dan cacat kasus tepi menurut prioritas P0/P1/P2, lalu memberi patch perbaikan minimal.".into(),
+      category: "Teknik & Pengembangan".into(),
+      content: "# Daftar Periksa Tinjauan Kode Ketat\n- Kelompokkan menurut P0 (penghambat/keamanan), P1 (cacat logika/performa), P2 (keterawatan).\n- Fokus periksa batas nilai kosong, kunci konkurensi, eskalasi izin, error yang tertelan, dan kebocoran sumber daya.\n- Tiap masalah sertakan lokasi kode persisnya dan solusi perbaikan minimal yang layak.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -844,11 +844,11 @@ pub fn default_skills(ts: i64) -> Vec<SkillRecord> {
     },
     SkillRecord {
       id: "skill-concise-cn".into(),
-      name: "精炼中文表达".into(),
+      name: "Ungkapan Bahasa Indonesia Ringkas".into(),
       slug: "concise-cn".into(),
-      description: "去除空话与客套，直击要点，优先使用短句与结构化列表。".into(),
-      category: "写作排版".into(),
-      content: "# 精炼表达约束\n- 禁止开场寒暄和复述问题。\n- 优先用编号列表与 Markdown 表格表达复杂信息。\n- 若问题存在关键前提缺失，先给最优默认答案，再补充 1~2 个澄清问题。".into(),
+      description: "Buang kata kosong dan basa-basi, langsung ke poin, utamakan kalimat pendek dan daftar terstruktur.".into(),
+      category: "Menulis & Tata Letak".into(),
+      content: "# Batasan Ungkapan Ringkas\n- Dilarang basa-basi pembuka dan mengulang pertanyaan.\n- Utamakan daftar bernomor dan tabel Markdown untuk informasi rumit.\n- Bila premis kunci pertanyaan hilang, beri jawaban bawaan terbaik dulu, lalu tambahkan 1-2 pertanyaan klarifikasi.".into(),
       enabled: true,
       scope: "global".into(),
       source_path: None,
@@ -1113,6 +1113,44 @@ pub fn load_store(path: &Path) -> MuseStoreFile {
   parsed.plugins = ensure_builtin_plugins(parsed.plugins);
   if parsed.skills.is_empty() {
     parsed.skills = default_skills(now_ms());
+  } else {
+    // Existing installs keep their seeded skills in the store file, so the
+    // Indonesian default_skills() above would never reach them. Replace a
+    // seeded skill only when it is still byte-for-byte the old Chinese
+    // default (same id, name, and content); anything the user edited,
+    // renamed, or created themselves is left untouched. Slug, enabled
+    // state, and scope are preserved.
+    const OLD_SEED_FINGERPRINTS: [(&str, &str, &str); 3] = [
+      (
+        "skill-research-brief",
+        "深度调研简报",
+        "# 深度调研简报规范\n- 开篇先给出 3 句以内的核心结论。\n- 区分【已核实事实】与【合理推断】，关键结论标注来源或依据。\n- 至少列出 2 条反面观点或潜在风险。\n- 结尾附带可执行的下一步行动清单。",
+      ),
+      (
+        "skill-code-reviewer",
+        "严格代码评审",
+        "# 严格代码评审清单\n- 按 P0（阻断/安全）、P1（逻辑缺陷/性能）、P2（可维护性）分级。\n- 重点核查空值边界、并发锁、鉴权越权、错误吞没与资源泄漏。\n- 每条问题给出具体代码位置与最小可行修复方案。",
+      ),
+      (
+        "skill-concise-cn",
+        "精炼中文表达",
+        "# 精炼表达约束\n- 禁止开场寒暄和复述问题。\n- 优先用编号列表与 Markdown 表格表达复杂信息。\n- 若问题存在关键前提缺失，先给最优默认答案，再补充 1~2 个澄清问题。",
+      ),
+    ];
+    let defaults = default_skills(now_ms());
+    for sk in parsed.skills.iter_mut() {
+      let untouched_seed = OLD_SEED_FINGERPRINTS
+        .iter()
+        .any(|(id, name, content)| sk.id == *id && sk.name == *name && sk.content == *content);
+      if untouched_seed {
+        if let Some(def) = defaults.iter().find(|d| d.id == sk.id) {
+          sk.name = def.name.clone();
+          sk.description = def.description.clone();
+          sk.category = def.category.clone();
+          sk.content = def.content.clone();
+        }
+      }
+    }
   }
   if parsed.quick_prompts.is_empty() {
     parsed.quick_prompts = default_quick_prompts();

@@ -771,7 +771,7 @@ function renderTopBar(): string {
         <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Mobile Relay running") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Mobile Relay Pairing")}">${ICO.phone}</button>
         <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="加密备份与 WebDAV 同步">${ICO.sync}</button>
         <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="偏好设置与检查更新">${ICO.settings}</button>
-        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : resolveLang(languagePref) === "en-US" ? "Ganti ke Bahasa Indonesia" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : resolveLang(languagePref) === "en-US" ? "ID" : "中"}</button>
+        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "en-US" ? "Current language: English, click for Bahasa Indonesia" : "Bahasa saat ini: Bahasa Indonesia, klik untuk English"}">${resolveLang(languagePref) === "en-US" ? "EN" : "ID"}</button>
         <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="切换深浅色主题">${isDark ? ICO.sun : ICO.moon}</button>
         <div class="top-divider"></div>
         ${primaryCta}
@@ -1941,7 +1941,6 @@ function renderSettingsStage(): string {
               </div>
               <select id="set-language" class="select" style="width:140px">
                 <option value="auto" ${languagePref === "auto" ? "selected" : ""}>${t("settingsLangAuto", languagePref)}</option>
-                <option value="zh-CN" ${languagePref === "zh-CN" ? "selected" : ""}>简体中文</option>
                 <option value="en-US" ${languagePref === "en-US" ? "selected" : ""}>English</option>
                 <option value="id-ID" ${languagePref === "id-ID" ? "selected" : ""}>Bahasa Indonesia</option>
               </select>
@@ -3115,7 +3114,7 @@ function bindEvents(): void {
 
   document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
     const curLang = resolveLang(languagePref);
-    const next: LanguageMode = curLang === "zh-CN" ? "en-US" : curLang === "en-US" ? "id-ID" : "zh-CN";
+    const next: LanguageMode = curLang === "en-US" ? "id-ID" : "en-US";
     languagePref = next;
     saveLanguagePref(next);
     render();
