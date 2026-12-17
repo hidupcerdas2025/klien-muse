@@ -205,10 +205,72 @@ function bi(zh: string, en: string): string {
 }
 
 function tri(zh: string, en: string, id: string): string {
-  // For native dialogs (confirm/alert) that the DOM i18n passes cannot reach:
+  // For dialogs/labels that the DOM i18n passes cannot reach:
   // pick the string for the active language directly.
   const lang = resolveLang(languagePref);
   return lang === "zh-CN" ? zh : lang === "id-ID" ? id : en;
+}
+
+interface AskConfirmOptions {
+  message: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  danger?: boolean;
+}
+
+let confirmQueue: Promise<unknown> = Promise.resolve();
+
+// In-app replacement for the native confirm dialog, whose buttons could be
+// clipped by the WebView window. Resolves true (confirm), false (cancel
+// button), or null (dismissed via Esc / backdrop click).
+function askConfirm(opts: AskConfirmOptions): Promise<boolean | null> {
+  const run = () =>
+    new Promise<boolean | null>((resolve) => {
+      const prevFocus = document.activeElement as HTMLElement | null;
+      const backdrop = document.createElement("div");
+      backdrop.className = "confirm-modal-backdrop";
+      backdrop.innerHTML = `
+        <div class="confirm-modal-box" role="alertdialog" aria-modal="true" aria-label="${esc(opts.message)}">
+          <div class="confirm-modal-body">${esc(opts.message)}</div>
+          <div class="confirm-modal-foot">
+            <button type="button" class="btn" data-confirm-cancel>${esc(opts.cancelLabel)}</button>
+            <button type="button" class="btn ${opts.danger ? "danger-solid" : "primary"}" data-confirm-ok>${esc(opts.confirmLabel)}</button>
+          </div>
+        </div>`;
+      const cancelBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-cancel]")!;
+      const okBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-ok]")!;
+      let settled = false;
+      const finish = (value: boolean | null) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+        prevFocus?.focus?.();
+        resolve(value);
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(null);
+        } else if (e.key === "Tab") {
+          e.preventDefault();
+          (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
+        }
+      };
+      cancelBtn.onclick = () => finish(false);
+      okBtn.onclick = () => finish(true);
+      backdrop.addEventListener("mousedown", (e) => {
+        if (e.target === backdrop) finish(null);
+      });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(backdrop);
+      // Safe default: destructive actions start focused on Cancel.
+      (opts.danger ? cancelBtn : okBtn).focus();
+    });
+  const result = confirmQueue.then(run, run);
+  confirmQueue = result.catch(() => undefined);
+  return result;
 }
 
 function saveSharedCapabilities(): void {
@@ -3563,15 +3625,27 @@ function bindEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-clear-account]").forEach((el) => {
-    el.onclick = () => {
-      if (!confirm(tri("确定清理该账号隔离容器内的所有登录态并重新登录？", "Clear all login state in this account's isolated container and log in again?", "Bersihkan semua status login di kontainer terisolasi akun ini dan login ulang?"))) return;
+    el.onclick = async () => {
+      const ok = await askConfirm({
+        message: tri("确定清理该账号隔离容器内的所有登录态并重新登录？", "Clear all login state in this account's isolated container and log in again?", "Bersihkan semua status login di kontainer terisolasi akun ini dan login ulang?"),
+        confirmLabel: tri("清理并重新登录", "Clear & log in again", "Ya, bersihkan"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.clearAccountSession(el.dataset.clearAccount!));
     };
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-account]").forEach((el) => {
-    el.onclick = () => {
-      if (!confirm(tri("确定删除该账号及其隔离容器数据？", "Delete this account and its isolated container data?", "Hapus akun ini beserta data kontainer terisolasinya?"))) return;
+    el.onclick = async () => {
+      const ok = await askConfirm({
+        message: tri("确定删除该账号及其隔离容器数据？", "Delete this account and its isolated container data?", "Hapus akun ini beserta data kontainer terisolasinya?"),
+        confirmLabel: tri("删除", "Delete", "Ya, hapus"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.deleteAccount(el.dataset.deleteAccount!));
     };
   });
@@ -3694,8 +3768,14 @@ function bindEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-group]").forEach((el) => {
-    el.onclick = () => {
-      if (!confirm(tri("确定删除该群聊？", "Delete this group chat?", "Hapus obrolan grup ini?"))) return;
+    el.onclick = async () => {
+      const ok = await askConfirm({
+        message: tri("确定删除该群聊？", "Delete this group chat?", "Hapus obrolan grup ini?"),
+        confirmLabel: tri("删除", "Delete", "Ya, hapus"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.deleteGroupChat(el.dataset.deleteGroup!));
     };
   });
@@ -3720,10 +3800,15 @@ function bindEvents(): void {
     if (g) void runAction(() => api.pinLatestRoundConclusion(g.id));
   });
 
-  document.getElementById("btn-group-new-topic")?.addEventListener("click", () => {
+  document.getElementById("btn-group-new-topic")?.addEventListener("click", async () => {
     const g = getActiveGroup();
     if (!g) return;
-    const keep = confirm(tri("开启新话题：点击「确定」保留共享上下文，点击「取消」同时清空共享上下文。", "Start a new topic: click OK to keep the shared context, or Cancel to also clear the shared context.", "Mulai topik baru: klik OK untuk mempertahankan konteks bersama, atau Batal untuk sekalian menghapus konteks bersama."));
+    const keep = await askConfirm({
+      message: tri("开启新话题：保留共享上下文，还是同时清空共享上下文？", "Start a new topic: keep the shared context, or clear it as well?", "Mulai topik baru: pertahankan konteks bersama, atau sekalian hapus konteks bersama?"),
+      confirmLabel: tri("保留上下文", "Keep context", "Pertahankan konteks"),
+      cancelLabel: tri("清空上下文", "Clear context too", "Hapus konteks juga"),
+    });
+    if (keep === null) return;
     void runAction(() => api.startGroupNewTopic(g.id, keep));
   });
 
@@ -4031,8 +4116,14 @@ function bindEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-skill]").forEach((el) => {
-    el.onclick = () => {
-      if (!confirm(tri("确定删除该 Skill？", "Delete this Skill?", "Hapus Skill ini?"))) return;
+    el.onclick = async () => {
+      const ok = await askConfirm({
+        message: tri("确定删除该 Skill？", "Delete this Skill?", "Hapus Skill ini?"),
+        confirmLabel: tri("删除", "Delete", "Ya, hapus"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.deleteSkill(el.dataset.deleteSkill!));
     };
   });
@@ -4065,8 +4156,14 @@ function bindEvents(): void {
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-plugin]").forEach((el) => {
-    el.onclick = () => {
-      if (!confirm(tri("确定卸载该自定义插件及其附带技能？", "Uninstall this custom plugin and its bundled skills?", "Copot plugin kustom ini beserta skill bawaannya?"))) return;
+    el.onclick = async () => {
+      const ok = await askConfirm({
+        message: tri("确定卸载该自定义插件及其附带技能？", "Uninstall this custom plugin and its bundled skills?", "Copot plugin kustom ini beserta skill bawaannya?"),
+        confirmLabel: tri("卸载", "Uninstall", "Ya, copot"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.deletePlugin(el.dataset.deletePlugin!));
     };
   });
@@ -4322,8 +4419,14 @@ function bindEvents(): void {
         showToast("已复制公网加密配对链接");
       }
     });
-    document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", () => {
-      if (!confirm(tri("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。", "Reset the pairing key? The old QR code and paired phones will be disconnected immediately and must scan again.", "Reset kunci pairing? QR lama dan HP yang sudah terpasang akan langsung terputus dan harus memindai ulang."))) return;
+    document.getElementById("btn-reset-relay-secrets")?.addEventListener("click", async () => {
+      const ok = await askConfirm({
+        message: tri("确定要重置配对密钥吗？旧二维码与已配对的手机将立即断开，需要重新扫码。", "Reset the pairing key? The old QR code and paired phones will be disconnected immediately and must scan again.", "Reset kunci pairing? QR lama dan HP yang sudah terpasang akan langsung terputus dan harus memindai ulang."),
+        confirmLabel: tri("重置", "Reset", "Ya, reset"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+        danger: true,
+      });
+      if (!ok) return;
       void runAction(() => api.resetRelaySecrets());
     });
   }

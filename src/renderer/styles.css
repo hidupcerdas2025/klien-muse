@@ -1291,13 +1291,16 @@ html, body, #app {
   color: var(--text-muted);
 }
 
-.prompt-skill-select {
+/* Higher specificity than the later .select rule, whose 8px vertical
+   padding clipped the label inside this 24px-high select. */
+.select.prompt-skill-select {
   width: 212px;
   min-width: 168px;
   max-width: 40%;
-  height: 24px;
-  padding: 0 8px;
+  height: 26px;
+  padding: 0 24px 0 9px;
   font-size: 11.5px;
+  line-height: 1.25;
   border-radius: 7px;
   flex: 0 1 auto;
   text-overflow: ellipsis;
@@ -2198,6 +2201,65 @@ button {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* ==================== Confirm modal (replaces the native confirm dialog) ==================== */
+.confirm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.44);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+  padding: 16px;
+  animation: backdropIn 150ms var(--ease-out);
+}
+
+.confirm-modal-box {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--modal-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: modalIn 200ms var(--ease-out);
+}
+
+.confirm-modal-body {
+  padding: 20px 20px 6px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+.confirm-modal-foot {
+  padding: 14px 20px 18px;
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn.danger-solid {
+  background: var(--danger);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn.danger-solid:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: transparent;
+  color: #ffffff;
+  filter: brightness(1.08);
 }
 
 .member-check-list {
