@@ -219,55 +219,74 @@ interface AskConfirmOptions {
 }
 
 let confirmQueue: Promise<unknown> = Promise.resolve();
+let confirmModalPending = 0;
+
+// The account stage is a native child webview that always paints above the
+// renderer HTML, so any renderer overlay must hide it via setModalOpen
+// (the same mechanism openModal and the lock screen already use). Keep one
+// sync point so closing one overlay never reveals the stage while another
+// overlay (regular modal, confirm modal, lock screen) is still open.
+function syncModalOpen(): Promise<void> {
+  const open = Boolean(modal) || confirmModalPending > 0 || (appLocked && Boolean(privacyPin));
+  return api.setModalOpen(open).catch(() => undefined);
+}
 
 // In-app replacement for the native confirm dialog, whose buttons could be
 // clipped by the WebView window. Resolves true (confirm), false (cancel
 // button), or null (dismissed via Esc / backdrop click).
 function askConfirm(opts: AskConfirmOptions): Promise<boolean | null> {
-  const run = () =>
-    new Promise<boolean | null>((resolve) => {
-      const prevFocus = document.activeElement as HTMLElement | null;
-      const backdrop = document.createElement("div");
-      backdrop.className = "confirm-modal-backdrop";
-      backdrop.innerHTML = `
-        <div class="confirm-modal-box" role="alertdialog" aria-modal="true" aria-label="${esc(opts.message)}">
-          <div class="confirm-modal-body">${esc(opts.message)}</div>
-          <div class="confirm-modal-foot">
-            <button type="button" class="btn" data-confirm-cancel>${esc(opts.cancelLabel)}</button>
-            <button type="button" class="btn ${opts.danger ? "danger-solid" : "primary"}" data-confirm-ok>${esc(opts.confirmLabel)}</button>
-          </div>
-        </div>`;
-      const cancelBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-cancel]")!;
-      const okBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-ok]")!;
-      let settled = false;
-      const finish = (value: boolean | null) => {
-        if (settled) return;
-        settled = true;
-        document.removeEventListener("keydown", onKey, true);
-        backdrop.remove();
-        prevFocus?.focus?.();
-        resolve(value);
-      };
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          finish(null);
-        } else if (e.key === "Tab") {
-          e.preventDefault();
-          (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
-        }
-      };
-      cancelBtn.onclick = () => finish(false);
-      okBtn.onclick = () => finish(true);
-      backdrop.addEventListener("mousedown", (e) => {
-        if (e.target === backdrop) finish(null);
+  confirmModalPending += 1;
+  const run = async (): Promise<boolean | null> => {
+    await syncModalOpen();
+    try {
+      return await new Promise<boolean | null>((resolve) => {
+        const prevFocus = document.activeElement as HTMLElement | null;
+        const backdrop = document.createElement("div");
+        backdrop.className = "confirm-modal-backdrop";
+        backdrop.innerHTML = `
+          <div class="confirm-modal-box" role="alertdialog" aria-modal="true" aria-label="${esc(opts.message)}">
+            <div class="confirm-modal-body">${esc(opts.message)}</div>
+            <div class="confirm-modal-foot">
+              <button type="button" class="btn" data-confirm-cancel>${esc(opts.cancelLabel)}</button>
+              <button type="button" class="btn ${opts.danger ? "danger-solid" : "primary"}" data-confirm-ok>${esc(opts.confirmLabel)}</button>
+            </div>
+          </div>`;
+        const cancelBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-cancel]")!;
+        const okBtn = backdrop.querySelector<HTMLButtonElement>("[data-confirm-ok]")!;
+        let settled = false;
+        const finish = (value: boolean | null) => {
+          if (settled) return;
+          settled = true;
+          document.removeEventListener("keydown", onKey, true);
+          backdrop.remove();
+          prevFocus?.focus?.();
+          resolve(value);
+        };
+        const onKey = (e: KeyboardEvent) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(null);
+          } else if (e.key === "Tab") {
+            e.preventDefault();
+            (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
+          }
+        };
+        cancelBtn.onclick = () => finish(false);
+        okBtn.onclick = () => finish(true);
+        backdrop.addEventListener("mousedown", (e) => {
+          if (e.target === backdrop) finish(null);
+        });
+        document.addEventListener("keydown", onKey, true);
+        document.body.appendChild(backdrop);
+        // Safe default: destructive actions start focused on Cancel.
+        (opts.danger ? cancelBtn : okBtn).focus();
       });
-      document.addEventListener("keydown", onKey, true);
-      document.body.appendChild(backdrop);
-      // Safe default: destructive actions start focused on Cancel.
-      (opts.danger ? cancelBtn : okBtn).focus();
-    });
+    } finally {
+      confirmModalPending -= 1;
+      await syncModalOpen();
+    }
+  };
   const result = confirmQueue.then(run, run);
   confirmQueue = result.catch(() => undefined);
   return result;
@@ -619,7 +638,7 @@ function applyTheme(): void {
 async function openModal(next: ModalState): Promise<void> {
   modalNeedsAnim = Boolean(next) && (!modal || modal.kind !== next?.kind);
   modal = next;
-  await api.setModalOpen(Boolean(next));
+  await syncModalOpen();
   render();
 }
 
@@ -3047,14 +3066,14 @@ function render(): void {
 
   if (appLocked && privacyPin) {
     lastRenderedShellHtml = "";
-    void api.setModalOpen(true);
+    void syncModalOpen();
     root.innerHTML = renderLockScreen();
     const inp = document.getElementById("lock-pin-input") as HTMLInputElement | null;
     const tryUnlock = () => {
       if ((inp?.value || "").trim() === privacyPin) {
         appLocked = false;
         lockError = "";
-        void api.setModalOpen(Boolean(modal));
+        void syncModalOpen();
         render();
       } else {
         lockError = t("lockWrong", languagePref);
@@ -3227,7 +3246,7 @@ function bindEvents(): void {
     if (!privacyPin) return;
     appLocked = true;
     lockError = "";
-    void api.setModalOpen(true);
+    void syncModalOpen();
     render();
   };
 
