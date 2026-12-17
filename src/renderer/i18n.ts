@@ -2,12 +2,12 @@ import type { LanguageMode } from "../shared/types";
 
 const LANG_STORAGE_KEY = "muse_switcher_language_v1";
 
-export type ResolvedLang = "zh-CN" | "en-US";
+export type ResolvedLang = "zh-CN" | "en-US" | "id-ID";
 
 export function loadLanguagePref(): LanguageMode {
   try {
     const raw = localStorage.getItem(LANG_STORAGE_KEY);
-    if (raw === "zh-CN" || raw === "en-US" || raw === "auto") return raw;
+    if (raw === "zh-CN" || raw === "en-US" || raw === "id-ID" || raw === "auto") return raw;
   } catch {
     // ignore
   }
@@ -24,9 +24,11 @@ export function saveLanguagePref(mode: LanguageMode): void {
 
 export function resolveLang(pref?: LanguageMode): ResolvedLang {
   const mode = pref ?? loadLanguagePref();
-  if (mode === "zh-CN" || mode === "en-US") return mode;
+  if (mode === "zh-CN" || mode === "en-US" || mode === "id-ID") return mode;
   const nav = (typeof navigator !== "undefined" ? navigator.language : "zh-CN") || "zh-CN";
-  return nav.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
+  const lower = nav.toLowerCase();
+  if (lower.startsWith("id")) return "id-ID";
+  return lower.startsWith("zh") ? "zh-CN" : "en-US";
 }
 
 const DICT = {
@@ -165,6 +167,74 @@ const DICT = {
     capEmpty: "No shared capabilities yet. Click '1. Send Audit Prompt', wait for Muse to reply, then click '2. Import Latest Reply'.",
     capDelete: "Remove",
     capSyncedTag: "Synced",
+  },
+  "id-ID": {
+    navAccounts: "Ruang Kerja",
+    navGroups: "Obrolan Grup",
+    navSkills: "Skill & Plugin",
+    addAccount: "Tambah Akun",
+    newGroup: "Grup Baru",
+    newSkill: "Skill Baru",
+    installPlugin: "Pasang Plugin",
+    backWorkspace: "Kembali ke Ruang Kerja",
+    pendingApprovalCount: "Menunggu",
+    updating: "Memperbarui",
+    updatePrefix: "Perbarui",
+    miniModeTitle: "Jendela Mini Pendamping (⌘M)",
+    miniExpand: "Pulihkan Jendela Penuh",
+    tasksTitle: "Papan Tugas Terjadwal",
+    tasksEmpty: "Tidak ada tugas terjadwal atau berulang yang terdeteksi di akun yang sudah dipanaskan. Buka akun yang punya tugas terjadwal lalu pindai ulang.",
+    tasksRefresh: "Pindai Ulang",
+    tasksOpenAccount: "Buka",
+    cmdPlaceholder: "Cari akun, perintah, atau prompt… (Esc untuk tutup)",
+    cmdTitle: "Palet Perintah",
+    cmdEmpty: "Tidak ada akun atau perintah yang cocok",
+    cmdSectionAccounts: "Ganti Akun",
+    cmdSectionActions: "Aksi Cepat",
+    cmdSectionPrompts: "Prompt Cepat",
+    cmdMiniToggle: "Tampilkan/Sembunyikan Jendela Mini",
+    cmdTasksOpen: "Buka Papan Tugas Terjadwal",
+    cmdBestQuota: "Ganti ke Akun Kuota Terbaik",
+    cmdHandoff: "Lanjutkan Percakapan di Akun Kuota Terbaik",
+    cmdRelay: "Buka Pemasangan Mobile Relay",
+    cmdTheme: "Ganti Tema Terang / Gelap",
+    cmdLang: "Ganti Bahasa Antarmuka (ZH / EN / ID)",
+    cmdLock: "Kunci Aplikasi Sekarang",
+    cmdZoomIn: "Perbesar Halaman Muse Aktif (⌘+)",
+    cmdZoomOut: "Perkecil Halaman Muse Aktif (⌘-)",
+    cmdZoomReset: "Atur Ulang Zoom Muse Aktif (⌘0)",
+    settingsTitle: "Preferensi & Pembaruan",
+    settingsLangTitle: "Bahasa Antarmuka",
+    settingsLangDesc: "Secara bawaan mengikuti bahasa sistem; bisa ganti antara Mandarin, Inggris, dan Indonesia seketika.",
+    settingsLangAuto: "Otomatis (Sistem)",
+    settingsThemeTitle: "Tema Tampilan",
+    settingsThemeDesc: "Ikuti tampilan sistem atau kunci mode Terang / Gelap.",
+    settingsThemeAuto: "Otomatis (Sistem)",
+    settingsThemeLight: "Terang",
+    settingsThemeDark: "Gelap",
+    settingsPinTitle: "Kunci PIN Privasi",
+    settingsPinDesc: "Atur PIN 4–8 digit untuk mengunci ruang kerja multi-akun dengan satu klik.",
+    settingsPinSet: "Atur PIN",
+    settingsPinChange: "Ganti PIN",
+    settingsPinClear: "Matikan Kunci",
+    settingsPinLockNow: "Kunci Sekarang",
+    lockHeading: "Muse Switcher Terkunci",
+    lockSub: "Masukkan PIN privasi untuk melanjutkan",
+    lockPlaceholder: "Masukkan PIN…",
+    lockUnlock: "Buka Kunci",
+    lockWrong: "PIN salah, silakan coba lagi",
+    groupIsolateMem: "Isolasi Memori Utama",
+    groupIsolateMemTip: "Menambahkan pemberitahuan isolasi memori di depan prompt grup agar diskusi grup tidak mencemari memori obrolan utama tiap akun",
+    capHubTitle: "Sinkron Skill & MCP Antar-Akun",
+    capHubDesc: "Audit Skill kustom dan MCP/Connector yang terpasang di akun Muse aktif, lalu sinkronkan sekaligus ke akun lain (tidak pernah membaca rahasia atau token).",
+    capStepAudit: "1. Kirim Prompt Audit",
+    capStepRead: "2. Impor Balasan Terakhir",
+    capStepPaste: "Tempel JSON",
+    capBatchSync: "Sinkron Sekaligus ke Akun Tujuan",
+    capSyncSelected: "Akun tujuan:",
+    capEmpty: "Belum ada kemampuan bersama. Klik '1. Kirim Prompt Audit', tunggu Muse membalas, lalu klik '2. Impor Balasan Terakhir'.",
+    capDelete: "Hapus",
+    capSyncedTag: "Tersinkron",
   },
 } as const;
 
