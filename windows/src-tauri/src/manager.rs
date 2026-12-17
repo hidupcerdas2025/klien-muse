@@ -925,6 +925,8 @@ impl AppManager {
           if st.store.accounts[idx].auto_alias
             || st.store.accounts[idx].alias.starts_with("待登录账号")
             || st.store.accounts[idx].alias.starts_with("Muse 账号")
+            || st.store.accounts[idx].alias.starts_with("Akun Belum Login")
+            || st.store.accounts[idx].alias.starts_with("Akun Muse")
           {
             st.store.accounts[idx].alias = email;
             st.store.accounts[idx].auto_alias = true;
@@ -1286,9 +1288,9 @@ impl AppManager {
           } else if let Some(em) = &email_hint {
             em.clone()
           } else if cookies.is_empty() {
-            format!("待登录账号 {count}")
+            format!("Akun Belum Login {count}")
           } else {
-            format!("Muse 账号 {count}")
+            format!("Akun Muse {count}")
           };
           st.store.accounts.push(MuseAccountRecord {
             id: id.clone(),
@@ -1353,7 +1355,7 @@ impl AppManager {
           let idx = st.store.accounts.iter().position(|a| a.id == id).ok_or("账号不存在")?;
           if let Some(a) = arg0.get("alias").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             let next: String = a.chars().take(48).collect();
-            if next != st.store.accounts[idx].alias && !next.starts_with("待登录账号") {
+            if next != st.store.accounts[idx].alias && !next.starts_with("待登录账号") && !next.starts_with("Akun Belum Login") {
               st.store.accounts[idx].alias = next;
               st.store.accounts[idx].auto_alias = false;
             }
@@ -1656,7 +1658,7 @@ impl AppManager {
             .filter_map(|m| {
               let role_raw = m.get("role").and_then(|r| r.as_str()).unwrap_or("message");
               let role = match role_raw {
-                "user" => "用户",
+                "user" => "Pengguna",
                 "assistant" => "Muse",
                 other => other,
               };
@@ -1684,7 +1686,7 @@ impl AppManager {
         }
         .ok_or("暂无其他可用账号可接力续聊")?;
         let handoff = format!(
-          "请承接以下上文继续帮我处理（这是刚从另一个 Muse 账号交接过来的对话上下文）：\n\n{excerpt}\n\n请简要确认已理解上下文，然后等待我的下一步指令。"
+          "Tolong lanjutkan dari konteks di bawah ini (ini konteks percakapan yang baru dialihkan dari akun Muse lain):\n\n{excerpt}\n\nKonfirmasikan singkat bahwa kamu memahami konteksnya, lalu tunggu instruksi saya berikutnya."
         );
         if let Ok(mut cb) = arboard::Clipboard::new() {
           let _ = cb.set_text(handoff.clone());
@@ -2007,13 +2009,13 @@ impl AppManager {
           .get("title")
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
-          .unwrap_or("Muse 对话导出");
+          .unwrap_or("Ekspor Percakapan Muse");
         let url = val
           .get("url")
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
           .unwrap_or("https://muse.ai/");
-        let mut md = format!("# {title}\n\n- 页面：{url}\n\n---\n\n");
+        let mut md = format!("# {title}\n\n- Halaman: {url}\n\n---\n\n");
         for (role, txt) in &clean_msgs {
           md.push_str(&format!("### {role}\n\n{txt}\n\n"));
         }
@@ -2245,7 +2247,7 @@ impl AppManager {
           name,
           slug,
           description: arg0.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-          category: arg0.get("category").and_then(|v| v.as_str()).unwrap_or("自定义").to_string(),
+          category: arg0.get("category").and_then(|v| v.as_str()).unwrap_or("Kustom").to_string(),
           content: arg0.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
           enabled: arg0.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
           scope: arg0.get("scope").and_then(|v| v.as_str()).unwrap_or("global").to_string(),
@@ -2973,7 +2975,7 @@ impl AppManager {
         id: uuid::Uuid::new_v4().to_string(),
         role: "user".into(),
         sender: None,
-        sender_name: "我".into(),
+        sender_name: "Saya".into(),
         content: content.clone(),
         created_at_ms: ts,
         status: "done".into(),
@@ -2988,9 +2990,9 @@ impl AppManager {
       let mut jobs: Vec<(EligibleMember, String, Option<String>)> = Vec::new();
       for (idx, (m, auto_ch)) in dispatch_list.into_iter().enumerate() {
         let stage = if g_clone.workflow_mode == "review" && total >= 2 {
-          if idx == 0 { Some("方案初稿".into()) }
-          else if idx == total - 1 && total >= 3 { Some("综合定稿".into()) }
-          else { Some("交叉评审".into()) }
+          if idx == 0 { Some("Draf Awal".into()) }
+          else if idx == total - 1 && total >= 3 { Some("Final Terpadu".into()) }
+          else { Some("Tinjauan Silang".into()) }
         } else {
           None
         };
@@ -3706,7 +3708,7 @@ impl AppManager {
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
         Ok(json!({
           "accountId": acc_id,
-          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("空间"),
+          "title": obj.get("title").and_then(|v| v.as_str()).unwrap_or("Space"),
           "url": obj.get("url").and_then(|v| v.as_str()).unwrap_or(&url_str),
           "spaces": obj.get("spaces").cloned().unwrap_or_else(|| json!([])),
           "items": view_obj.get("items").cloned().unwrap_or_else(|| json!([])),
@@ -3781,7 +3783,7 @@ impl AppManager {
         let url_str = wv.url().ok().map(|u| u.to_string()).unwrap_or_else(|| "https://muse.ai/".into());
         let title_str = label_txt
           .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
-          .unwrap_or("空间");
+          .unwrap_or("Space");
         let summary_str = html_obj
           .get("summaryText")
           .and_then(|v| v.as_str())
@@ -3862,7 +3864,7 @@ impl AppManager {
           .and_then(|v| v.as_str())
           .filter(|s| !s.trim().is_empty())
           .or_else(|| view_obj.get("title").and_then(|v| v.as_str()))
-          .unwrap_or("空间");
+          .unwrap_or("Space");
         let summary_str = html_obj
           .get("summaryText")
           .and_then(|v| v.as_str())

@@ -793,23 +793,23 @@ pub fn default_quick_prompts() -> Vec<QuickPromptRecord> {
   vec![
     QuickPromptRecord {
       id: "qp-summary".into(),
-      label: "总结要点".into(),
-      content: "请将上述内容提炼为 3~5 条核心结论，并列出下一步行动项：".into(),
+      label: "Ringkasan Poin".into(),
+      content: "Ringkas isi di atas menjadi 3-5 kesimpulan inti, lalu daftar langkah berikutnya:".into(),
     },
     QuickPromptRecord {
       id: "qp-verify".into(),
-      label: "核查来源".into(),
-      content: "请逐条核查上述结论中的关键事实与数据来源，标出不确定项：".into(),
+      label: "Periksa Sumber".into(),
+      content: "Periksa satu per satu fakta kunci dan sumber data pada kesimpulan di atas, tandai yang belum pasti:".into(),
     },
     QuickPromptRecord {
       id: "qp-table".into(),
-      label: "转成表格".into(),
-      content: "请把上述信息整理为结构化 Markdown 对比表格，突出差异与结论：".into(),
+      label: "Jadikan Tabel".into(),
+      content: "Susun informasi di atas menjadi tabel perbandingan Markdown terstruktur, tonjolkan perbedaan dan kesimpulannya:".into(),
     },
     QuickPromptRecord {
       id: "qp-continue".into(),
-      label: "继续深入".into(),
-      content: "请顺着当前思路继续展开细节，补充可执行方案与潜在风险：".into(),
+      label: "Perdalam".into(),
+      content: "Lanjutkan alur pikir saat ini lebih detail, tambahkan rencana yang bisa dijalankan dan risiko potensialnya:".into(),
     },
   ]
 }
@@ -880,9 +880,9 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
   vec![
     PluginRecord {
       id: "builtin-auto-approve".into(),
-      name: "Muse 自动授权确认守护".into(),
+      name: "Penjaga Konfirmasi Otorisasi Otomatis Muse".into(),
       version: "1.0.0".into(),
-      description: "监听 Muse 工具/网页操作授权弹窗，自动点击「单次允许」；遇到删除、支付、登出等高危操作自动跳过。".into(),
+      description: "Memantau popup otorisasi tool/operasi web Muse dan otomatis mengeklik Izinkan Sekali; operasi berisiko tinggi seperti hapus, pembayaran, dan keluar akun dilewati.".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: false,
@@ -896,9 +896,9 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-quick-skill-palette".into(),
-      name: "页内 Skill 快捷指令 (/slash)".into(),
+      name: "Perintah Cepat Skill di Halaman (/slash)".into(),
       version: "1.0.0".into(),
-      description: "在 Muse 对话框中输入 / 触发全局 Skill 与插件快捷指令补全，一键展开技能模板，并支持顶栏快捷注入。".into(),
+      description: "Ketik / di kotak obrolan Muse untuk memicu pelengkapan perintah cepat Skill global dan plugin, kembangkan templat skill sekali klik, dan suntik cepat dari bilah atas.".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: true,
@@ -908,15 +908,15 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
       slash_commands: Some(vec![
         PluginSlashCommand {
           command: "summary".into(),
-          title: "总结要点".into(),
-          description: "将当前内容提炼为 3-5 条核心结论".into(),
-          template: "请将以下内容提炼为 3~5 条核心结论，并列出待办事项：\n\n{{input}}".into(),
+          title: "Ringkasan Poin".into(),
+          description: "Ringkas isi saat ini menjadi 3-5 kesimpulan inti".into(),
+          template: "Ringkas isi berikut menjadi 3-5 kesimpulan inti, lalu daftar hal yang perlu dilakukan:\n\n{{input}}".into(),
         },
         PluginSlashCommand {
           command: "translate".into(),
-          title: "中英互译（信达雅）".into(),
-          description: "自动识别语言并给出自然流畅的译文".into(),
-          template: "请将以下内容自然流畅地翻译（中文翻英文，其他语言翻简体中文），保留术语准确性：\n\n{{input}}".into(),
+          title: "Terjemah Indonesia-Inggris".into(),
+          description: "Kenali bahasa otomatis dan beri terjemahan yang alami dan lancar".into(),
+          template: "Terjemahkan isi berikut secara alami dan lancar (Indonesia ke Inggris, Inggris ke Indonesia), jaga ketepatan istilahnya:\n\n{{input}}".into(),
         },
       ]),
       webhooks: None,
@@ -925,9 +925,9 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-conversation-exporter".into(),
-      name: "Muse 对话导出 Markdown".into(),
+      name: "Ekspor Percakapan Muse ke Markdown".into(),
       version: "1.0.0".into(),
-      description: "一键提取当前 Muse 会话的完整消息记录，导出为结构化 Markdown 文件。".into(),
+      description: "Ambil seluruh riwayat pesan sesi Muse saat ini sekali klik dan ekspor sebagai berkas Markdown terstruktur.".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: true,
@@ -941,15 +941,15 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-custom-theme-css".into(),
-      name: "Muse 页面布局与样式增强".into(),
+      name: "Peningkatan Tata Letak & Gaya Halaman Muse".into(),
       version: "1.0.0".into(),
-      description: "向 Muse 页面安全注入自定义 CSS（如宽屏对话、紧凑排版、隐藏冗余横幅等）。".into(),
+      description: "Suntikkan CSS kustom dengan aman ke halaman Muse (mis. obrolan layar lebar, tata letak ringkas, sembunyikan banner berlebih).".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: false,
       category: "ui".into(),
       config: p4_cfg,
-      custom_css: Some("/* Muse 宽屏阅读增强 */\nmain [class*='max-w-'] { max-width: 1080px !important; }".into()),
+      custom_css: Some("/* Peningkatan baca layar lebar Muse */\nmain [class*='max-w-'] { max-width: 1080px !important; }".into()),
       slash_commands: None,
       webhooks: None,
       bundled_skills: None,
@@ -957,9 +957,9 @@ pub fn default_builtin_plugins(ts: i64) -> Vec<PluginRecord> {
     },
     PluginRecord {
       id: "builtin-quota-keepalive".into(),
-      name: "后台保活与额度自动巡检".into(),
+      name: "Jaga Aktif Latar & Periksa Kuota Otomatis".into(),
       version: "1.0.0".into(),
-      description: "定时检测已登录 Muse 账号的会话有效性与订阅/额外额度，支持后台预热秒切与可选同代理隔离。".into(),
+      description: "Periksa berkala keabsahan sesi dan kuota langganan/ekstra akun Muse yang sudah login, dukung siaga latar untuk ganti cepat dan isolasi proxy yang sama bila dipilih.".into(),
       author: "Muse Switcher".into(),
       builtin: true,
       enabled: true,
@@ -984,6 +984,25 @@ pub fn ensure_builtin_plugins(existing: Vec<PluginRecord>) -> Vec<PluginRecord> 
   for def in defaults {
     if let Some(mut prev) = by_id.remove(&def.id) {
       prev.builtin = true;
+      // Existing installs keep the old Chinese builtin plugin name and
+      // description in the store file. Refresh them only when the name is
+      // still exactly the old Chinese default; user-renamed plugins and
+      // their config/enabled state are left untouched.
+      const OLD_BUILTIN_NAMES: [&str; 5] = [
+        "Muse 自动授权确认守护",
+        "页内 Skill 快捷指令 (/slash)",
+        "Muse 对话导出 Markdown",
+        "Muse 页面布局与样式增强",
+        "后台保活与额度自动巡检",
+      ];
+      if OLD_BUILTIN_NAMES.contains(&prev.name.as_str()) {
+        prev.name = def.name.clone();
+        prev.description = def.description.clone();
+        prev.slash_commands = def.slash_commands.clone();
+        if prev.custom_css.as_deref().is_some_and(|css| css.contains("宽屏阅读增强")) {
+          prev.custom_css = def.custom_css.clone();
+        }
+      }
       for (k, v) in def.config {
         prev.config.entry(k).or_insert(v);
       }
@@ -1028,7 +1047,7 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
     },
     SiteAdapterConfig {
       id: "generic".into(),
-      name: "通用适配兜底".into(),
+      name: "Adapter Umum Cadangan".into(),
       host_patterns: sv(&["*"]),
       composer_selectors: sv(&["textarea", "[contenteditable=\"true\"]", "[role=\"textbox\"]"]),
       send_button_selectors: sv(&["button[data-testid*=\"send\" i]", "button[aria-label*=\"Send\" i]", "button[aria-label*=\"发送\"]", "button[type=\"submit\"]"]),
@@ -1154,6 +1173,67 @@ pub fn load_store(path: &Path) -> MuseStoreFile {
   }
   if parsed.quick_prompts.is_empty() {
     parsed.quick_prompts = default_quick_prompts();
+  } else {
+    // Same untouched-seed migration for the default quick prompts.
+    const OLD_QP_FINGERPRINTS: [(&str, &str, &str); 4] = [
+      ("qp-summary", "总结要点", "请将上述内容提炼为 3~5 条核心结论，并列出下一步行动项："),
+      ("qp-verify", "核查来源", "请逐条核查上述结论中的关键事实与数据来源，标出不确定项："),
+      ("qp-table", "转成表格", "请把上述信息整理为结构化 Markdown 对比表格，突出差异与结论："),
+      ("qp-continue", "继续深入", "请顺着当前思路继续展开细节，补充可执行方案与潜在风险："),
+    ];
+    let defaults = default_quick_prompts();
+    for qp in parsed.quick_prompts.iter_mut() {
+      let untouched = OLD_QP_FINGERPRINTS
+        .iter()
+        .any(|(id, label, content)| qp.id == *id && qp.label == *label && qp.content == *content);
+      if untouched {
+        if let Some(def) = defaults.iter().find(|d| d.id == qp.id) {
+          qp.label = def.label.clone();
+          qp.content = def.content.clone();
+        }
+      }
+    }
+  }
+  // Migrate untouched Chinese default account aliases, keeping the number.
+  // Aliases the user renamed themselves do not match the exact default
+  // pattern ("待登录账号 N" / "Muse 账号 N") and are left alone.
+  for acc in parsed.accounts.iter_mut() {
+    for (old_prefix, new_prefix) in [
+      ("待登录账号", "Akun Belum Login"),
+      ("Muse 账号", "Akun Muse"),
+    ] {
+      if let Some(rest) = acc.alias.strip_prefix(old_prefix) {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+          acc.alias = format!("{new_prefix} {rest}");
+        }
+      }
+    }
+  }
+  // Stored group-chat rows from before the localization: own sender name
+  // and review stage labels.
+  for g in parsed.group_chats.iter_mut() {
+    for m in g.messages.iter_mut() {
+      if m.role == "user" && m.sender_name == "我" {
+        m.sender_name = "Saya".into();
+      }
+      if let Some(stage) = m.stage_label.as_deref() {
+        m.stage_label = Some(
+          match stage {
+            "方案初稿" => "Draf Awal",
+            "交叉评审" => "Tinjauan Silang",
+            "综合定稿" => "Final Terpadu",
+            other => other,
+          }
+          .to_string(),
+        );
+      }
+    }
+  }
+  for sk in parsed.skills.iter_mut() {
+    if sk.category == "自定义" {
+      sk.category = "Kustom".into();
+    }
   }
   if let Some(pl) = parsed.plugins.iter_mut().find(|p| p.id == "builtin-auto-approve") {
     pl.enabled = parsed.settings.auto_approve;

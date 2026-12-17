@@ -131,19 +131,19 @@ pub fn build_review_stage_instruction(
   critiques: &[(String, String)],
 ) -> String {
   match stage {
-    "draft" => "你负责本轮【方案初稿】：请给出清晰、完整、结构化的第一版回答，便于其他成员评审。".into(),
+    "draft" => "Kamu bertugas membuat [Draf Awal] ronde ini: beri jawaban versi pertama yang jelas, lengkap, dan terstruktur agar mudah ditinjau anggota lain.".into(),
     "critique" => format!(
-      "你负责本轮【交叉评审】：以下是「{draft_author}」给出的初稿，请重点指出遗漏、事实错误、边界风险或更好的替代方案，并给出具体修改建议：\n---\n{}\n---",
+      "Kamu bertugas melakukan [Tinjauan Silang] ronde ini: berikut draf dari \"{draft_author}\", fokus tunjukkan yang terlewat, kesalahan fakta, risiko kasus tepi, atau alternatif yang lebih baik, dan beri saran perbaikan konkret:\n---\n{}\n---",
       draft_text.chars().take(3200).collect::<String>()
     ),
     _ => {
       let mut block = format!(
-        "你负责本轮【综合定稿】：请吸收初稿与所有评审意见，输出最终完整、可直接落地的定稿方案。\n【初稿 · {draft_author}】：\n{}\n",
+        "Kamu bertugas membuat [Final Terpadu] ronde ini: serap draf awal dan semua masukan tinjauan, keluarkan solusi final yang lengkap dan siap dijalankan.\n[Draf Awal · {draft_author}]:\n{}\n",
         draft_text.chars().take(2400).collect::<String>()
       );
       for (author, txt) in critiques {
         block.push_str(&format!(
-          "\n【评审 · {author}】：\n{}\n",
+          "\n[Tinjauan · {author}]:\n{}\n",
           txt.chars().take(1600).collect::<String>()
         ));
       }
@@ -170,12 +170,12 @@ pub fn build_group_member_prompt(
     .map(|r| r.role.trim())
     .filter(|r| !r.is_empty())
   {
-    sys_parts.push(format!("[你的角色定位]\n{role}"));
+    sys_parts.push(format!("[Peran Kamu]\n{role}"));
   }
   if include_knowledge {
     if !group.shared_context.trim().is_empty() {
       sys_parts.push(format!(
-        "[群聊共享上下文]\n{}",
+        "[Konteks Bersama Grup]\n{}",
         group.shared_context.trim().chars().take(3600).collect::<String>()
       ));
     }
@@ -186,7 +186,7 @@ pub fn build_group_member_prompt(
       .map(|s| format!("### {}\n{}", s.name, s.content.trim()))
       .collect();
     if !enabled_skills.is_empty() {
-      sys_parts.push(format!("[已启用共享技能]\n{}", enabled_skills.join("\n\n")));
+      sys_parts.push(format!("[Skill Bersama Aktif]\n{}", enabled_skills.join("\n\n")));
     }
   }
   if group.workflow_mode == "a2a_relay" && hop_depth < group.max_relay_hops {
@@ -197,7 +197,7 @@ pub fn build_group_member_prompt(
       .collect();
     if !peers.is_empty() {
       sys_parts.push(format!(
-        "[A2A 协作接力]\n你是群聊成员「{member_alias}」。如需把下一步交给其他成员处理，可在回复末尾 @对应成员（可选：{}）。",
+        "[Estafet Kolaborasi A2A]\nKamu anggota grup \"{member_alias}\". Bila langkah berikutnya perlu diserahkan ke anggota lain, @-mention anggota itu di akhir balasanmu (pilihan: {}).",
         peers.join(" ")
       ));
     }
@@ -207,10 +207,10 @@ pub fn build_group_member_prompt(
   let mut user_parts = Vec::new();
   if let Some(st) = stage_instruction {
     if !st.trim().is_empty() {
-      user_parts.push(format!("[阶段要求]\n{}", st.trim()));
+      user_parts.push(format!("[Instruksi Tahap]\n{}", st.trim()));
     }
   }
-  user_parts.push(format!("[当前问题]\n{}", raw_user_content.trim()));
+  user_parts.push(format!("[Pertanyaan Saat Ini]\n{}", raw_user_content.trim()));
   let user_prompt = user_parts.join("\n\n");
 
   let mut web_parts = Vec::new();
@@ -218,7 +218,7 @@ pub fn build_group_member_prompt(
     web_parts.push(system_prompt.clone());
   }
   web_parts.push(user_prompt.clone());
-  web_parts.push("（请直接回答「当前问题」，不要复述上方方括号标题）".into());
+  web_parts.push("(Jawab langsung \"Pertanyaan Saat Ini\", jangan ulangi judul dalam kurung siku di atas)".into());
 
   BuiltGroupPrompt {
     system_prompt,
@@ -244,7 +244,7 @@ pub fn summarize_latest_round(group: &GroupChatRecord) -> Option<String> {
   if replies.is_empty() {
     return None;
   }
-  Some(format!("### 话题：{q}\n{}", replies.join("\n")))
+  Some(format!("### Topik: {q}\n{}", replies.join("\n")))
 }
 
 pub async fn execute_openai_api_turn<F>(
@@ -442,7 +442,7 @@ pub fn parse_skill_markdown(
 ) -> SkillRecord {
   let mut name = fallback_name.to_string();
   let mut description = String::new();
-  let mut category = "自定义".to_string();
+  let mut category = "Kustom".to_string();
   let mut scope = "global".to_string();
   let mut body = raw.trim().to_string();
 

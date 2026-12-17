@@ -290,7 +290,7 @@ pub fn parse_legacy_chrome_export(raw: &str) -> Result<Vec<LegacyChromeAccount>,
       .and_then(|v| v.as_str())
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
-      .unwrap_or_else(|| format!("迁移账号 {}", i + 1));
+      .unwrap_or_else(|| format!("Akun Migrasi {}", i + 1));
     let note = item
       .get("note")
       .and_then(|v| v.as_str())
