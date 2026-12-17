@@ -21,7 +21,6 @@ use crate::models::{
   WebDavConfig,
 };
 use crate::muse_scripts;
-use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -1042,46 +1041,17 @@ impl AppManager {
       }
     });
 
-    // Startup 3.5s silent update check + 30-minute background polling
-    let mgr_upd = Arc::clone(self);
-    let app_upd = app.clone();
-    tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(Duration::from_millis(3500)).await;
-      loop {
-        let enabled = mgr_upd.inner.lock().await.store.settings.auto_check_updates;
-        if enabled {
-          let _ = mgr_upd.perform_update_check(&app_upd, true).await;
-        }
-        tokio::time::sleep(Duration::from_secs(1800)).await;
-      }
-    });
   }
 
-  pub async fn perform_update_check(&self, app: &AppHandle, silent: bool) -> ManagerSnapshot {
-    let ver = {
-      let mut st = self.inner.lock().await;
-      if st.update_state.status == "downloading" || st.update_state.status == "installing" {
-        return Self::make_snapshot_locked(&st);
-      }
-      st.update_state.status = "checking".into();
-      st.update_state.message = Some("正在检查 GitHub 最新版本…".into());
-      st.update_state.current_version.clone()
-    };
-    self.emit_snapshot(app).await;
-    let res = fetch_latest_github_release(&ver).await;
+  pub async fn perform_update_check(&self, app: &AppHandle, _silent: bool) -> ManagerSnapshot {
+    // Update checks against the upstream GitHub repo are disabled in this
+    // private build: report the current version without any network call.
     {
       let mut st = self.inner.lock().await;
-      st.update_state = res.clone();
-      if !silent {
-        if res.has_update {
-          st.notice = Some(format!(
-            "发现新版本 v{}，点击右上角「更新」即可自动安装",
-            res.latest_version.as_deref().unwrap_or("")
-          ));
-        } else if let Some(msg) = &res.message {
-          st.notice = Some(msg.clone());
-        }
-      }
+      let ver = st.update_state.current_version.clone();
+      st.update_state = crate::models::UpdateState::initial(&ver);
+      st.update_state.status = "up_to_date".into();
+      st.update_state.message = Some(format!("当前版本 v{ver}（自动检查更新已停用）"));
     }
     self.emit_snapshot(app).await
   }
@@ -2637,59 +2607,7 @@ impl AppManager {
         Ok(serde_json::to_value(self.perform_update_check(app, silent).await).unwrap())
       }
 
-      "installUpdate" => {
-        let (dl_url, exp_size) = {
-          let mut st = self.inner.lock().await;
-          let url = st
-            .update_state
-            .download_url
-            .clone()
-            .filter(|u| !u.is_empty())
-            .ok_or("当前 Release 暂未包含 Windows 安装包，请点「前往 GitHub」手动下载")?;
-          let sz = st.update_state.asset_size;
-          st.update_state.status = "downloading".into();
-          st.update_state.progress = 0.05;
-          st.update_state.message = Some("正在下载 Windows 安装包…".into());
-          (url, sz)
-        };
-        self.emit_snapshot(app).await;
-        let mgr_prog = Arc::clone(self);
-        let app_prog = app.clone();
-        let res = download_and_launch_windows_installer(&dl_url, exp_size, move |prog, msg| {
-          let m = Arc::clone(&mgr_prog);
-          let a = app_prog.clone();
-          tauri::async_runtime::spawn(async move {
-            {
-              let mut st = m.inner.lock().await;
-              st.update_state.status = if prog >= 1.0 { "installing".into() } else { "downloading".into() };
-              st.update_state.progress = prog;
-              st.update_state.message = Some(msg);
-            }
-            m.emit_snapshot(&a).await;
-          });
-        })
-        .await;
-        match res {
-          Ok(_) => {
-            let snap = self.emit_snapshot(app).await;
-            let app_exit = app.clone();
-            tauri::async_runtime::spawn(async move {
-              tokio::time::sleep(Duration::from_millis(800)).await;
-              app_exit.exit(0);
-            });
-            Ok(serde_json::to_value(snap).unwrap())
-          }
-          Err(e) => {
-            {
-              let mut st = self.inner.lock().await;
-              st.update_state.status = "error".into();
-              st.update_state.message = Some(e.clone());
-            }
-            self.emit_snapshot(app).await;
-            Err(e)
-          }
-        }
-      }
+      "installUpdate" => Err("自动更新已停用，请手动安装新版本".to_string()),
 
       // ---- Backup & WebDAV ----
       "exportEncryptedBackup" => {
