@@ -27,6 +27,7 @@ import {
 } from "./capability-sync";
 import { loadLanguagePref, resolveLang, saveLanguagePref, t } from "./i18n";
 import { applyEnglishDomPass, pickLocalizedReleaseNotes, translateZhToEn } from "./i18n-dom";
+import { applyIndonesianDomPass, translateEnToId } from "./i18n-id-dom";
 import { BRAND_LOGO_SVG, ICO } from "./icons";
 
 const api: MuseDesktopApi = createNativeMuseApi();
@@ -199,7 +200,8 @@ function applyDynamicAvatarAccent(): void {
 }
 
 function bi(zh: string, en: string): string {
-  return resolveLang(languagePref) === "en-US" ? en : zh;
+  // id-ID takes the English string; the Indonesian DOM pass localizes it.
+  return resolveLang(languagePref) === "zh-CN" ? zh : en;
 }
 
 function saveSharedCapabilities(): void {
@@ -519,7 +521,13 @@ function esc(s: unknown): string {
 }
 
 function showToast(text: string, isError = false): void {
-  const displayText = resolveLang(languagePref) === "en-US" ? translateZhToEn(text) : text;
+  const resolvedToastLang = resolveLang(languagePref);
+  const displayText =
+    resolvedToastLang === "zh-CN"
+      ? text
+      : resolvedToastLang === "id-ID"
+        ? translateEnToId(translateZhToEn(text))
+        : translateZhToEn(text);
   localToast = { text: displayText, isError };
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -763,7 +771,7 @@ function renderTopBar(): string {
         <button class="top-icon-btn ${snapshot.relayState?.running ? "has-online-dot" : ""}" id="btn-open-relay-modal" data-no-drag="1" title="${snapshot.relayState?.running ? bi("手机互联运行中 · 点击查看扫码配对", "Mobile Relay running") : bi("手机互联（Muse Relay）· 手机扫码连接多个 Muse 账号", "Mobile Relay Pairing")}">${ICO.phone}</button>
         <button class="top-icon-btn ${sec === "sync" ? "active" : ""}" data-nav="sync" data-no-drag="1" title="加密备份与 WebDAV 同步">${ICO.sync}</button>
         <button class="top-icon-btn ${sec === "settings" ? "active" : ""}" data-nav="settings" data-no-drag="1" title="偏好设置与检查更新">${ICO.settings}</button>
-        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : "中"}</button>
+        <button class="top-icon-btn top-lang-btn" id="btn-toggle-lang" data-no-drag="1" data-no-i18n="1" title="${resolveLang(languagePref) === "zh-CN" ? "Switch to English" : resolveLang(languagePref) === "en-US" ? "Ganti ke Bahasa Indonesia" : "切换为简体中文"}">${resolveLang(languagePref) === "zh-CN" ? "EN" : resolveLang(languagePref) === "en-US" ? "ID" : "中"}</button>
         <button class="top-icon-btn" id="btn-toggle-theme" data-no-drag="1" title="切换深浅色主题">${isDark ? ICO.sun : ICO.moon}</button>
         <div class="top-divider"></div>
         ${primaryCta}
@@ -984,25 +992,6 @@ function renderAccountCard(acc: MuseAccountRecord, idx: number): string {
   `;
 }
 
-const GITHUB_REPO_URL = "https://github.com/lucaisgrowing/muse-switcher";
-const GITHUB_ISSUE_URL = "https://github.com/lucaisgrowing/muse-switcher/issues/new";
-
-function renderSidebarCommunityBanner(): string {
-  return `
-    <div class="gh-dock">
-      <button class="gh-dock-btn star" data-open-url="${GITHUB_REPO_URL}" title="喜欢请在 GitHub 点个 Star">
-        <span class="gh-dock-ico">${ICO.github}</span>
-        <span>Star</span>
-      </button>
-      <span class="gh-dock-sep"></span>
-      <button class="gh-dock-btn issue" data-open-url="${GITHUB_ISSUE_URL}" title="需要更多功能？请提 Issue">
-        <span class="gh-dock-ico">${ICO.messageCircle}</span>
-        <span>提 Issue</span>
-      </button>
-    </div>
-  `;
-}
-
 function isWinPlatform(): boolean {
   return snapshot?.platform === "win32";
 }
@@ -1102,7 +1091,6 @@ function renderSidebar(): string {
         ${noticeHtml}
         <div class="sidebar-body">${cards}</div>
         ${renderSidebarDownloadPill()}
-        ${renderSidebarCommunityBanner()}
         <div class="sidebar-foot">
           <span>${snapshot.accounts.length} 账号 · ${snapshot.warmAccountIds.length} 已预热</span>
           <span class="kbd">${modKeyLabel()}1-9 切号</span>
@@ -1221,11 +1209,6 @@ function renderAccountsStage(): string {
               </div>
               <div class="hint-text" style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <span>当前版本 v${esc(snapshot?.appVersion || "1.6.8")}</span>
-                <span>·</span>
-                <button class="btn xs ghost" id="btn-empty-check-update" style="padding:1px 6px">检查更新</button>
-                <span>·</span>
-                <button class="btn xs ghost" data-open-url="${GITHUB_REPO_URL}" title="喜欢请在 GitHub 点个 Star" style="padding:1px 6px">${ICO.github} Star</button>
-                <button class="btn xs ghost" data-open-url="${GITHUB_ISSUE_URL}" title="需要更多功能？请提 Issue" style="padding:1px 6px">${ICO.messageCircle} 反馈</button>
               </div>
             </div>
             <div class="atelier-right">
@@ -1845,10 +1828,6 @@ function renderSyncStage(): string {
 function renderSettingsStage(): string {
   if (!snapshot) return `<main class="stage"></main>`;
   const st = snapshot.settings;
-  const upd = snapshot.updateState;
-  const isChecking = upd?.status === "checking";
-  const isUpdating = upd?.status === "downloading" || upd?.status === "installing";
-  const pct = Math.round((upd?.progress || 0) * 100);
 
   const noticeHtml = localToast
     ? `<div class="notice-bar ${localToast.isError ? "error" : ""}" style="margin:0">${esc(localToast.text)}</div>`
@@ -1867,48 +1846,6 @@ function renderSettingsStage(): string {
             </div>
           </div>
           ${noticeHtml}
-
-          <div class="panel-card">
-            <div class="panel-card-head">
-              <div>
-                <div class="panel-card-title">
-                  ${ICO.sparkles} 软件更新与自动升级
-                  <span class="badge muted">当前 v${esc(snapshot.appVersion)}</span>
-                  ${
-                    upd?.hasUpdate && upd.latestVersion
-                      ? `<span class="badge">新版本 v${esc(upd.latestVersion)}</span>`
-                      : upd?.status === "up_to_date"
-                        ? `<span class="badge ok">已是最新</span>`
-                        : ""
-                  }
-                </div>
-                <div class="panel-card-desc">${esc(upd?.message || "从 GitHub Releases 检查新版本，并支持一键下载、自动替换与重启。")}</div>
-              </div>
-              <div class="field-row">
-                <button class="btn sm" id="btn-check-updates" ${isChecking || isUpdating ? "disabled" : ""}>${ICO.refresh} ${isChecking ? "检查中…" : "检查更新"}</button>
-                ${
-                  upd?.hasUpdate
-                    ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `更新中 ${pct}%` : "立即自动更新"}</button>`
-                    : ""
-                }
-              </div>
-            </div>
-            ${
-              isUpdating
-                ? `<div class="update-banner">
-                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd?.message || "正在更新…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
-                    <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
-                  </div>`
-                : ""
-            }
-            <div class="toggle-row" style="border-top:1px solid var(--border);padding-top:10px">
-              <div>
-                <strong>启动时自动检查更新</strong>
-                <small>后台静默检测 GitHub Releases 新版本，有更新时在顶部栏轻提示。</small>
-              </div>
-              <input type="checkbox" class="switch" id="set-auto-updates" ${st.autoCheckUpdates !== false ? "checked" : ""} />
-            </div>
-          </div>
 
           <div class="panel-card">
             <div class="panel-card-title">常规与保活</div>
@@ -2006,6 +1943,7 @@ function renderSettingsStage(): string {
                 <option value="auto" ${languagePref === "auto" ? "selected" : ""}>${t("settingsLangAuto", languagePref)}</option>
                 <option value="zh-CN" ${languagePref === "zh-CN" ? "selected" : ""}>简体中文</option>
                 <option value="en-US" ${languagePref === "en-US" ? "selected" : ""}>English</option>
+                <option value="id-ID" ${languagePref === "id-ID" ? "selected" : ""}>Bahasa Indonesia</option>
               </select>
             </div>
             <div class="toggle-row">
@@ -2046,19 +1984,6 @@ function renderSettingsStage(): string {
             <div class="field-row">
               <button class="btn primary" id="btn-save-adapters">保存适配覆盖</button>
               <button class="btn" id="btn-reset-adapters">恢复默认</button>
-            </div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-head">
-              <div>
-                <div class="panel-card-title">${ICO.github} 开源仓库与反馈</div>
-                <div class="panel-card-desc">喜欢欢迎点个 Star 支持，有新需求或问题欢迎提交 Issue。</div>
-              </div>
-              <div class="field-row">
-                <button class="btn sm primary" data-open-url="${GITHUB_REPO_URL}">${ICO.github} Star</button>
-                <button class="btn sm" data-open-url="${GITHUB_ISSUE_URL}">${ICO.messageCircle} 提 Issue</button>
-              </div>
             </div>
           </div>
 
@@ -2186,8 +2111,7 @@ function renderModal(): string {
                   <button class="btn sm primary" id="btn-save-relay-url" ${rm.testing ? "disabled" : ""}>保存并连接</button>
                 </div>
                 <div class="hint-text">
-                  免费自建（每天 10 万次免费请求，支持直接粘贴 https:// 或 wss://）：
-                  <a href="#" data-open-url="https://github.com/lucaisgrowing/muse-switcher/tree/main/relay-worker">查看 1 分钟部署说明</a>
+                  免费自建（每天 10 万次免费请求，支持直接粘贴 https:// 或 wss://），部署说明见仓库 relay-worker 目录。
                 </div>
               </div>
 
@@ -2384,7 +2308,7 @@ function renderModal(): string {
                   ? `<div class="update-error-banner">
                       <strong>⚠️ 自动更新失败（未重启）</strong>
                       <div>${esc(upd.message || "网络连接中断，下载未完成")}</div>
-                      <div class="err-tip">点击下方「重试自动更新」将自动启用兼容通道重试；若网络仍受限，可点「前往 GitHub」手动下载安装包覆盖安装。</div>
+                      <div class="err-tip">点击下方「重试自动更新」将自动启用兼容通道重试。</div>
                     </div>`
                   : `<div class="hint-text">${esc(upd?.message || "")}</div>`
             }
@@ -2395,11 +2319,6 @@ function renderModal(): string {
             }
           </div>
           <div class="modal-foot">
-            ${
-              upd?.releaseUrl
-                ? `<button class="btn" id="btn-open-release-url">前往 GitHub</button>`
-                : ""
-            }
             ${
               upd?.hasUpdate && upd.downloadUrl
                 ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>稍后再说</button>
@@ -3115,6 +3034,8 @@ function render(): void {
   modalNeedsAnim = false;
   if (resolvedLang === "en-US") {
     applyEnglishDomPass(root);
+  } else if (resolvedLang === "id-ID") {
+    applyIndonesianDomPass(root);
   }
 
   bindEvents();
@@ -3193,7 +3114,8 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-toggle-lang")?.addEventListener("click", () => {
-    const next: LanguageMode = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+    const curLang = resolveLang(languagePref);
+    const next: LanguageMode = curLang === "zh-CN" ? "en-US" : curLang === "en-US" ? "id-ID" : "zh-CN";
     languagePref = next;
     saveLanguagePref(next);
     render();
@@ -3414,7 +3336,8 @@ function bindEvents(): void {
           const isDark = document.documentElement.dataset.theme === "dark";
           await runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
         } else if (act === "lang") {
-          languagePref = resolveLang(languagePref) === "zh-CN" ? "en-US" : "zh-CN";
+          const curCmdLang = resolveLang(languagePref);
+          languagePref = curCmdLang === "zh-CN" ? "en-US" : curCmdLang === "en-US" ? "id-ID" : "zh-CN";
           saveLanguagePref(languagePref);
           render();
         } else if (act === "lock") {
@@ -4424,10 +4347,6 @@ function bindEvents(): void {
     });
     document.getElementById("btn-install-update-now")?.addEventListener("click", () => {
       void runAction(() => api.installUpdate());
-    });
-    document.getElementById("btn-open-release-url")?.addEventListener("click", () => {
-      const url = snapshot?.updateState?.releaseUrl;
-      if (url) void runAction(() => api.openExternalUrl(url));
     });
   }
 

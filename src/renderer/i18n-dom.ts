@@ -639,12 +639,12 @@ export function translateZhToEn(raw: string): string {
 
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE", "PRE"]);
 
-export function pickLocalizedReleaseNotes(raw: string, lang: "zh-CN" | "en-US"): string {
+export function pickLocalizedReleaseNotes(raw: string, lang: "zh-CN" | "en-US" | "id-ID"): string {
   const text = (raw || "").trim();
   if (!text) return "";
   const enMatch = text.match(/(?:^|\n)#{1,3}\s*English\s*\n([\s\S]*?)(?=\n#{1,3}\s|$)/i);
   const zhMatch = text.match(/(?:^|\n)#{1,3}\s*中文\s*\n([\s\S]*?)(?=\n#{1,3}\s|$)/);
-  if (lang === "en-US" && enMatch?.[1]?.trim()) return enMatch[1].trim();
+  if (lang !== "zh-CN" && enMatch?.[1]?.trim()) return enMatch[1].trim();
   if (lang === "zh-CN" && zhMatch?.[1]?.trim()) return zhMatch[1].trim();
   return text;
 }

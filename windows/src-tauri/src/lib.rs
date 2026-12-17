@@ -4,7 +4,6 @@ mod manager;
 mod models;
 mod muse_scripts;
 mod relay;
-mod updater;
 
 use manager::AppManager;
 use serde_json::Value;
@@ -50,28 +49,18 @@ pub fn run() {
     .manage(Arc::clone(&mgr))
     .setup(move |app| {
       let show_item = MenuItemBuilder::with_id("tray_toggle", "显示 / 隐藏 Muse Switcher").build(app)?;
-      let upd_item = MenuItemBuilder::with_id("tray_update", "检查更新…").build(app)?;
       let quit_item = MenuItemBuilder::with_id("tray_quit", "退出 Muse Switcher").build(app)?;
       let tray_menu = MenuBuilder::new(app)
         .item(&show_item)
-        .item(&upd_item)
         .separator()
         .item(&quit_item)
         .build()?;
 
-      let mgr_tray = Arc::clone(&mgr);
       let mut tray_builder = TrayIconBuilder::new()
         .tooltip("Muse Switcher")
         .menu(&tray_menu)
         .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
           "tray_toggle" => toggle_main_window(app_handle),
-          "tray_update" => {
-            let m = Arc::clone(&mgr_tray);
-            let a = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-              let _ = m.perform_update_check(&a, false).await;
-            });
-          }
           "tray_quit" => {
             QUIT_REQUESTED.store(true, Ordering::SeqCst);
             app_handle.exit(0);
