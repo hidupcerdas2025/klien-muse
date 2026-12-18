@@ -55,6 +55,14 @@ pub struct MuseAccountRecord {
   pub tags: Vec<String>,
   #[serde(default)]
   pub email_locked: bool,
+  /// Diagnostik Play/Save video: matikan injeksi non-esensial
+  /// (RUNTIME/NET_HOOK/suspend/RAF) untuk akun ini saja.
+  #[serde(default)]
+  pub diagnostic_bare_webview: bool,
+  /// Diagnostik Play/Save video: identitas mobile (UA Android +
+  /// userAgentData mobile) untuk akun ini saja.
+  #[serde(default)]
+  pub diagnostic_mobile_identity: bool,
 }
 
 fn default_unknown() -> String {

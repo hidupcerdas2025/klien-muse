@@ -352,6 +352,8 @@ type ModalState =
       tags: string;
       proxyUrl: string;
       timezone: string;
+      diagnosticBareWebview: boolean;
+      diagnosticMobileIdentity: boolean;
       cookieText: string;
       proxyTestMsg: string;
     }
@@ -2608,6 +2610,18 @@ function renderModal(): string {
               <input id="m-acc-tz" class="input" placeholder="留空跟随系统时区" value="${esc(modal.timezone)}" />
             </div>
             <div class="field">
+              <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer">
+                <input id="m-acc-diag-bare" type="checkbox" ${modal.diagnosticBareWebview ? "checked" : ""} style="margin-top:2px" />
+                <span>${tri("诊断模式：关闭非必要注入（测试视频播放/保存）", "Diagnostic: disable non-essential injections (test video play/save)", "Diagnostik: matikan injeksi non-esensial (tes play/save video)")}</span>
+              </label>
+              <div class="hint-text">${tri("仅此账号；额度/身份自动更新暂停。", "This account only; quota/identity auto-refresh pauses.", "Hanya akun ini; pembaruan kuota/identitas otomatis berhenti sementara.")}</div>
+              <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-top:8px">
+                <input id="m-acc-diag-mobile" type="checkbox" ${modal.diagnosticMobileIdentity ? "checked" : ""} style="margin-top:2px" />
+                <span>${tri("诊断模式：移动端身份（测试视频播放/保存）", "Diagnostic: mobile identity (test video play/save)", "Diagnostik: identitas mobile (tes play/save video)")}</span>
+              </label>
+              <div class="hint-text">${tri("仅此账号；聊天界面可能变成移动端布局。", "This account only; chat UI may switch to mobile layout.", "Hanya akun ini; tampilan chat bisa berubah jadi tata letak mobile.")}</div>
+            </div>
+            <div class="field">
               <label>导入 Cookie（可选，支持 JSON 数组 / Netscape cookies.txt / HTTP Cookie 请求头）</label>
               <textarea id="m-acc-cookie" class="textarea mono" rows="4" placeholder="粘贴 muse.ai（及可选 meta.com）Cookie，系统自动过滤其他域名…">${esc(modal.cookieText)}</textarea>
               <div class="hint-text">提示：同时包含 .muse.ai 与 .meta.com Cookie 时，可自动识别真实邮箱。</div>
@@ -3405,6 +3419,8 @@ function openAddAccountModal(): Promise<void> {
     tags: "",
     proxyUrl: "",
     timezone: "",
+    diagnosticBareWebview: false,
+    diagnosticMobileIdentity: false,
     cookieText: "",
     proxyTestMsg: "",
   });
@@ -3881,6 +3897,8 @@ function bindEvents(): void {
         tags: (acc.tags || []).join(", "),
         proxyUrl: acc.proxyUrl || "",
         timezone: acc.timezone || "",
+        diagnosticBareWebview: Boolean(acc.diagnosticBareWebview),
+        diagnosticMobileIdentity: Boolean(acc.diagnosticMobileIdentity),
         cookieText: "",
         proxyTestMsg: "",
       });
@@ -4843,6 +4861,8 @@ function bindEvents(): void {
       m.tags = (document.getElementById("m-acc-tags") as HTMLInputElement)?.value || "";
       m.proxyUrl = proxy;
       m.timezone = (document.getElementById("m-acc-tz") as HTMLInputElement)?.value || "";
+      m.diagnosticBareWebview = Boolean((document.getElementById("m-acc-diag-bare") as HTMLInputElement)?.checked);
+      m.diagnosticMobileIdentity = Boolean((document.getElementById("m-acc-diag-mobile") as HTMLInputElement)?.checked);
       m.cookieText = (document.getElementById("m-acc-cookie") as HTMLTextAreaElement)?.value || "";
       m.proxyTestMsg = "正在测速…";
       render();
@@ -4865,6 +4885,8 @@ function bindEvents(): void {
         .filter(Boolean);
       const proxyUrl = (document.getElementById("m-acc-proxy") as HTMLInputElement)?.value || "";
       const timezone = (document.getElementById("m-acc-tz") as HTMLInputElement)?.value || "";
+      const diagnosticBareWebview = Boolean((document.getElementById("m-acc-diag-bare") as HTMLInputElement)?.checked);
+      const diagnosticMobileIdentity = Boolean((document.getElementById("m-acc-diag-mobile") as HTMLInputElement)?.checked);
       const cookieText = (document.getElementById("m-acc-cookie") as HTMLTextAreaElement)?.value || "";
       void runAction(async () => {
         if (m.editingId) {
@@ -4876,10 +4898,12 @@ function bindEvents(): void {
             tags,
             proxyUrl: proxyUrl || null,
             timezone: timezone || null,
+            diagnosticBareWebview,
+            diagnosticMobileIdentity,
             cookieText: cookieText || undefined,
           });
         } else {
-          await api.createAccount({ alias, note, tags, proxyUrl, timezone, cookieText });
+          await api.createAccount({ alias, note, tags, proxyUrl, timezone, diagnosticBareWebview, diagnosticMobileIdentity, cookieText });
         }
         await openModal(null);
       });

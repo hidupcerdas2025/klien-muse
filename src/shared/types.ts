@@ -64,6 +64,8 @@ export interface MuseAccountRecord {
   lastSyncedAtMs: number | null;
   pinned?: boolean;
   tags?: string[];
+  diagnosticBareWebview?: boolean;
+  diagnosticMobileIdentity?: boolean;
 }
 
 export interface QuickPromptRecord {

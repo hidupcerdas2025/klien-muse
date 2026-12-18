@@ -44,6 +44,8 @@ export interface MuseDesktopApi {
     cookieText?: string;
     tags?: string[];
     pinned?: boolean;
+    diagnosticBareWebview?: boolean;
+    diagnosticMobileIdentity?: boolean;
   }) => Promise<ManagerSnapshot>;
   selectAccount: (accountId: string) => Promise<ManagerSnapshot>;
   updateAccount: (payload: {
@@ -56,6 +58,8 @@ export interface MuseDesktopApi {
     cookieText?: string;
     tags?: string[];
     pinned?: boolean;
+    diagnosticBareWebview?: boolean;
+    diagnosticMobileIdentity?: boolean;
   }) => Promise<ManagerSnapshot>;
   togglePinAccount: (accountId: string) => Promise<ManagerSnapshot>;
   deleteAccount: (accountId: string) => Promise<ManagerSnapshot>;

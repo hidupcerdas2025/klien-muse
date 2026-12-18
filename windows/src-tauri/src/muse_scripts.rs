@@ -61,6 +61,68 @@ pub const IDENTITY_INIT_JS: &str = r####"  (() => {
     } catch (_) {}
   })();"####;
 
+/// Identitas mobile diagnostik (sakelar per akun, default mati).
+/// Di browser HP user video chat bisa diputar+diunduh, di webview
+/// desktop ini situs tidak membuat pemutar walau tanpa proxy dan
+/// identitas JS sudah Chrome desktop biasa. Skrip ini + UA Android
+/// di manager.rs menguji apakah situs hanya memberi pemutar/Save
+/// ke mobile. Risiko: UI chat bisa berubah jadi tata letak mobile.
+/// Header Sec-CH-UA jaringan: menyetel UserAgent WebView2 dapat
+/// menghapus header Sec-CH-UA-* (dokumentasi Microsoft), jadi
+/// penanda WebView2 di header kemungkinan sudah hilang sejak
+/// user_agent builder dipasang; sakelar ini menguji sisanya.
+pub const MOBILE_IDENTITY_INIT_JS: &str = r####"  (() => {
+    try {
+      if (window.__museIdentityInstalled) return;
+      window.__museIdentityInstalled = true;
+      const brands = [
+        { brand: 'Chromium', version: '159' },
+        { brand: 'Google Chrome', version: '159' },
+        { brand: 'Not/A)Brand', version: '8' }
+      ];
+      const fullVersionList = brands.map((b) => ({
+        brand: b.brand,
+        version: b.brand === 'Not/A)Brand' ? '8.0.0.0' : '159.0.0.0'
+      }));
+      const uaData = {
+        brands,
+        mobile: true,
+        platform: 'Android',
+        getHighEntropyValues: (hints) => Promise.resolve({
+          architecture: 'arm',
+          bitness: '64',
+          brands,
+          fullVersionList,
+          mobile: true,
+          model: 'Pixel 8',
+          platform: 'Android',
+          platformVersion: '14.0.0',
+          uaFullVersion: '159.0.0.0',
+          wow64: false
+        }),
+        toJSON: () => ({ brands, mobile: true, platform: 'Android' })
+      };
+      try {
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {
+          configurable: true,
+          enumerable: true,
+          get: () => uaData
+        });
+      } catch (_) {
+        try {
+          Object.defineProperty(navigator, 'userAgentData', {
+            configurable: true, enumerable: true, value: uaData
+          });
+        } catch (_) {}
+      }
+      try {
+        Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {
+          configurable: true, enumerable: true, get: () => 5
+        });
+      } catch (_) {}
+    } catch (_) {}
+  })();"####;
+
 pub const BACKGROUND_RAF_INIT_JS: &str = r####"  (() => {
     try {
       if (window.__museRafInstalled) return;
