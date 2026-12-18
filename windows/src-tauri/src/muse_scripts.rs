@@ -181,6 +181,45 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         + ' shareNative=' + (typeof navigator.share === 'function')
         + ' canShareNative=' + (typeof navigator.canShare === 'function')
         + ' fullscreenEnabled=' + Boolean(document.fullscreenEnabled));
+      // Diagnosis putaran keempat (log user): klik More options dan
+      // Save sampai ke halaman (disabled=false), tetapi sesudahnya
+      // tidak ada picker/anchor/fetch/share/on_download sama sekali.
+      // Jalur Save situs lolos dari permukaan yang shim tangkap, jadi
+      // shim kini (a) menginstrumentasi fetch/XHR/window.open/anchor/
+      // createObjectURL/error sesudah klik Save, dan (b) memasang
+      // watchdog: bila dalam beberapa detik tidak ada jalur unduhan
+      // yang terpicu, shim mengunduh sendiri media yang sedang tampil
+      // (elemen video terbesar yang terlihat saat Save diklik, atau
+      // blob video yang dibuat situs sesudah klik). SEMUA jalur ini
+      // berjalan di webview akun yang sama sehingga tetap keluar lewat
+      // proxy/jembatan akun itu; bila gagal, berhenti dengan notice —
+      // tidak pernah ada fallback koneksi langsung/IP rumah.
+      let lastSaveClickAt = 0;
+      let savePathwayAt = 0;
+      let candidateMediaUrl = '';
+      let candidateBlob = null;
+      let candidateBlobAt = 0;
+      let saveInflight = 0;
+      let watchdogTimer = null;
+      const schemeHost = (u) => {
+        try { const x = new URL(String(u || ''), location.href); return x.protocol + '//' + (x.hostname || ''); }
+        catch (_) { return String(u || '').split(':')[0] + ':'; }
+      };
+      const inSaveWindow = () => lastSaveClickAt > 0 && (Date.now() - lastSaveClickAt) < 20000;
+      const markPathway = (what) => {
+        if (inSaveWindow()) { savePathwayAt = Date.now(); slog('jalur unduhan terpicu: ' + what); }
+      };
+      const fileNameFrom = (url, disposition) => {
+        try {
+          const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition || '');
+          if (m) return decodeURIComponent(m[1]);
+        } catch (_) {}
+        try {
+          const base = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+          if (/\.[a-z0-9]{2,5}$/i.test(base)) return base;
+        } catch (_) {}
+        return 'muse-video.mp4';
+      };
       const triggerDownload = (href, name) => {
         // Atribut download SELALU dipasang: tanpa itu klik anchor blob
         // hanya menavigasi frame ke blob (pratinjau), bukan mengunduh,
@@ -192,6 +231,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         a.dataset.museSaveShim = '1';
         a.style.display = 'none';
         (document.body || document.documentElement).appendChild(a);
+        markPathway('triggerDownload');
         slog('triggerDownload skema=' + String(href).split(':')[0]
           + ' nama=' + a.download);
         a.click();
@@ -241,10 +281,159 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const label = String(el.getAttribute('aria-label') || el.textContent || '')
             .replace(/\s+/g, ' ').trim().slice(0, 40);
           if (/save|download|more options|simpan|unduh/i.test(label)) {
+            let cursor = '';
+            try { cursor = getComputedStyle(el).cursor; } catch (_) {}
             slog('klik terdeteksi label="' + label + '" disabled='
               + Boolean(el.disabled) + ' ariaDisabled='
-              + String(el.getAttribute('aria-disabled')));
+              + String(el.getAttribute('aria-disabled'))
+              + ' cursor=' + cursor);
+            // Kandidat media: video terlihat terbesar (penampil layar
+            // penuh / pesan chat), cadangan gambar terlihat terbesar.
+            try {
+              let best = null; let bestArea = 0;
+              document.querySelectorAll('video').forEach((v) => {
+                const r = v.getBoundingClientRect();
+                const area = r.width * r.height;
+                const src = v.currentSrc || v.src || '';
+                if (src && area > bestArea) { bestArea = area; best = src; }
+              });
+              if (!best) document.querySelectorAll('img').forEach((im) => {
+                const r = im.getBoundingClientRect();
+                const area = r.width * r.height;
+                if (im.src && area > bestArea) { bestArea = area; best = im.src; }
+              });
+              if (best) {
+                candidateMediaUrl = best;
+                slog('kandidat media ' + schemeHost(best));
+              } else {
+                slog('kandidat media tidak ditemukan');
+              }
+            } catch (_) {}
+            if (/^save$|download|simpan|unduh/i.test(label)) {
+              lastSaveClickAt = Date.now();
+              savePathwayAt = 0;
+              candidateBlob = null;
+              if (watchdogTimer) clearTimeout(watchdogTimer);
+              const clickedAt = lastSaveClickAt;
+              const check = () => {
+                if (clickedAt !== lastSaveClickAt) return;
+                if (savePathwayAt >= clickedAt) return;
+                if (saveInflight > 0 && Date.now() - clickedAt < 15000) {
+                  slog('watchdog: permintaan situs masih berjalan, menunggu');
+                  watchdogTimer = setTimeout(check, 3000);
+                  return;
+                }
+                slog('watchdog: tidak ada jalur unduhan situs, shim mengunduh sendiri');
+                (async () => {
+                  try {
+                    if (candidateBlob && candidateBlobAt >= clickedAt) {
+                      saveBlob(candidateBlob, 'muse-video.mp4');
+                      return;
+                    }
+                    if (!candidateMediaUrl) throw new Error('media tidak ditemukan di halaman');
+                    if (candidateMediaUrl.startsWith('blob:') || candidateMediaUrl.startsWith('data:')) {
+                      triggerDownload(candidateMediaUrl, 'muse-video.mp4');
+                      return;
+                    }
+                    // Fetch di webview akun ini: keluar lewat
+                    // proxy/jembatan akun yang sama. Gagal = berhenti
+                    // dengan notice, TANPA fallback IP rumah.
+                    const resp = await fetch(candidateMediaUrl, { credentials: 'include' });
+                    const ct = resp.headers.get('content-type') || '';
+                    const cd = resp.headers.get('content-disposition') || '';
+                    slog('watchdog fetch ' + schemeHost(candidateMediaUrl)
+                      + ' status=' + resp.status + ' tipe=' + ct
+                      + ' disposition=' + Boolean(cd));
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    const blob = await resp.blob();
+                    saveBlob(blob, fileNameFrom(candidateMediaUrl, cd));
+                  } catch (err) {
+                    saveNotice('Save gagal: ' + String(err && err.message || err)
+                      + '. Unduhan dihentikan, tidak dialihkan ke koneksi langsung.');
+                  }
+                })();
+              };
+              watchdogTimer = setTimeout(check, 3500);
+            }
           }
+        } catch (_) {}
+      }, true);
+      // Instrumentasi jalur Save yang lolos dari shim: fetch/XHR/
+      // createObjectURL/error hanya dicatat dalam jendela sesudah klik
+      // Save (skema+host saja, tanpa path/query bertoken).
+      try {
+        const origFetch2 = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          const watch = inSaveWindow();
+          if (watch) { saveInflight++; slog('fetch sesudah Save ' + method + ' ' + schemeHost(url)); }
+          const p = origFetch2(input, init);
+          if (watch) p.then((resp) => {
+            saveInflight = Math.max(0, saveInflight - 1);
+            try {
+              slog('fetch selesai ' + schemeHost(url) + ' status=' + resp.status
+                + ' tipe=' + (resp.headers.get('content-type') || '')
+                + ' disposition=' + Boolean(resp.headers.get('content-disposition')));
+            } catch (_) {}
+          }).catch((err) => {
+            saveInflight = Math.max(0, saveInflight - 1);
+            slog('fetch gagal ' + schemeHost(url) + ': ' + String(err && err.message || err));
+          });
+          return p;
+        };
+      } catch (err) { slog('instrumentasi fetch gagal: ' + String(err && err.message || err)); }
+      try {
+        const origXhrOpen = XMLHttpRequest.prototype.open;
+        const origXhrSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function (method, url) {
+          this.__museSaveUrl = String(url || '');
+          this.__museSaveMethod = String(method || 'GET').toUpperCase();
+          return origXhrOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function () {
+          if (inSaveWindow()) {
+            saveInflight++;
+            slog('XHR sesudah Save ' + this.__museSaveMethod + ' ' + schemeHost(this.__museSaveUrl));
+            this.addEventListener('loadend', () => {
+              saveInflight = Math.max(0, saveInflight - 1);
+              try {
+                slog('XHR selesai ' + schemeHost(this.__museSaveUrl) + ' status=' + this.status
+                  + ' tipe=' + (this.getResponseHeader('content-type') || '')
+                  + ' disposition=' + Boolean(this.getResponseHeader('content-disposition')));
+              } catch (_) {}
+            });
+          }
+          return origXhrSend.apply(this, arguments);
+        };
+      } catch (err) { slog('instrumentasi XHR gagal: ' + String(err && err.message || err)); }
+      try {
+        const origCreateObjectURL = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = function (obj) {
+          const url = origCreateObjectURL(obj);
+          try {
+            if (inSaveWindow() && obj && typeof obj === 'object' && 'size' in obj) {
+              slog('createObjectURL sesudah Save tipe=' + (obj.type || '') + ' ukuran=' + obj.size);
+              if (String(obj.type || '').startsWith('video/') || obj.size > 100000) {
+                candidateBlob = obj; candidateBlobAt = Date.now();
+              }
+            }
+          } catch (_) {}
+          return url;
+        };
+      } catch (_) {}
+      window.addEventListener('error', (ev) => {
+        if (inSaveWindow()) slog('error halaman sesudah Save: ' + String(ev.message || '').slice(0, 160));
+      }, true);
+      window.addEventListener('unhandledrejection', (ev) => {
+        if (inSaveWindow()) slog('promise ditolak sesudah Save: '
+          + String(ev.reason && ev.reason.message || ev.reason || '').slice(0, 160));
+      });
+      document.addEventListener('submit', (ev) => {
+        try {
+          const f = ev.target;
+          if (inSaveWindow() && f) slog('form submit sesudah Save ' + String(f.method || 'get').toUpperCase()
+            + ' ' + schemeHost(f.action || location.href));
         } catch (_) {}
       }, true);
       // showSaveFilePicker -> handle palsu yang menampung tulisan lalu
@@ -265,6 +454,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             const accept = opts.types && opts.types[0] && opts.types[0].accept;
             if (accept) mime = Object.keys(accept)[0] || '';
           } catch (_) {}
+          markPathway('showSaveFilePicker');
           slog('showSaveFilePicker dipanggil nama=' + name + ' mime=' + mime);
           const parts = [];
           let closed = false;
@@ -330,13 +520,27 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           try {
             if (!(this.dataset && this.dataset.museSaveShim === '1')) {
               const href = this.href || '';
+              if (inSaveWindow()) {
+                slog('anchor.click ' + schemeHost(href)
+                  + ' download="' + (this.getAttribute('download') || '')
+                  + '" target=' + (this.target || '')
+                  + ' connected=' + this.isConnected);
+                if (this.hasAttribute('download') || this.target === '_blank') {
+                  markPathway('anchor.click');
+                }
+              }
               const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
               if (isBlobData && (this.hasAttribute('download')
                 || this.target === '_blank' || !this.isConnected)) {
-                slog('anchor.click blob/data download="'
-                  + (this.getAttribute('download') || '')
-                  + '" connected=' + this.isConnected);
                 triggerDownload(href, this.getAttribute('download') || '');
+                return;
+              }
+              // Anchor https lepas ber-atribut download: klik aslinya
+              // tidak selalu memulai unduhan di WebView2. Unduh lewat
+              // anchor shim di webview yang sama (proxy akun ini).
+              if (!this.isConnected && this.hasAttribute('download')
+                && /^https?:\/\//i.test(href)) {
+                triggerDownload(href, this.getAttribute('download') || fileNameFrom(href, ''));
                 return;
               }
             }
@@ -383,8 +587,29 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
               targetHost = u.hostname;
             } catch (_) {}
             if (sameOrigin) {
+              // Sebelumnya dibiarkan bawaan dan ternyata tidak sampai
+              // on_download. Ambil sendiri di webview ini (proxy akun
+              // yang sama); gagal = notice + berhenti, tanpa fallback
+              // koneksi langsung.
               slog('klik tautan unduhan same-origin host=' + targetHost
-                + ' (dibiarkan bawaan)');
+                + ', mengambil via fetch');
+              ev.preventDefault();
+              ev.stopPropagation();
+              markPathway('tautan same-origin');
+              const name2 = a.getAttribute('download') || '';
+              (async () => {
+                try {
+                  const resp = await fetch(href, { credentials: 'include' });
+                  const cd = resp.headers.get('content-disposition') || '';
+                  slog('fetch same-origin status=' + resp.status
+                    + ' disposition=' + Boolean(cd));
+                  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                  saveBlob(await resp.blob(), name2 || fileNameFrom(href, cd));
+                } catch (err) {
+                  saveNotice('Save gagal: ' + String(err && err.message || err)
+                    + '. Unduhan dihentikan, tidak dialihkan ke koneksi langsung.');
+                }
+              })();
               return;
             }
             slog('klik tautan unduhan cross-origin host=' + targetHost
@@ -404,7 +629,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                 }
                 saveBlob(blob, fileName || 'muse-file');
               } catch (err) {
-                saveNotice('Save gagal diambil langsung, membuka tautan aslinya: '
+                saveNotice('Save gagal diambil langsung, membuka tautan aslinya di jendela akun ini: '
                   + String(err && err.message || err));
                 const b = document.createElement('a');
                 b.href = href;
@@ -429,6 +654,11 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         window.open = function (url, target, features) {
           try {
             const u = String(url || '');
+            if (inSaveWindow()) {
+              slog('window.open sesudah Save ' + schemeHost(u)
+                + ' target=' + String(target || ''));
+              markPathway('window.open');
+            }
             if (u.startsWith('blob:') || u.startsWith('data:')) {
               slog('window.open ' + u.split(':')[0] + ': -> unduh di frame ini');
               triggerDownload(u, '');
@@ -447,10 +677,20 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       try {
         const nativeShare = typeof navigator.share === 'function'
           ? navigator.share.bind(navigator) : null;
-        navigator.canShare = (data) => Boolean(data
-          && ((data.files && data.files.length) || data.url || data.text || data.title));
+        let canShareLogged = false;
+        navigator.canShare = (data) => {
+          const ok = Boolean(data
+            && ((data.files && data.files.length) || data.url || data.text || data.title));
+          if (inSaveWindow() && !canShareLogged) {
+            canShareLogged = true;
+            slog('canShare dipanggil berkas=' + (data && data.files ? data.files.length : 0)
+              + ' hasil=' + ok);
+          }
+          return ok;
+        };
         navigator.share = async (data) => {
           const d = data || {};
+          markPathway('navigator.share');
           slog('navigator.share dipanggil berkas='
             + (d.files ? d.files.length : 0)
             + ' url=' + Boolean(d.url) + ' teks=' + Boolean(d.text));

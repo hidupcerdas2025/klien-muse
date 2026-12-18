@@ -428,6 +428,19 @@ fn url_scheme_host(url: &Url) -> String {
   )
 }
 
+/// Catat navigasi yang DIIZINKAN ke host selain muse.ai / file media
+/// langsung: jalur Save situs bisa berupa navigasi anchor https tanpa
+/// atribut download yang sebelumnya tidak terlihat di log sama sekali.
+/// Hanya skema+host; navigasi muse.ai biasa tidak dicatat agar log
+/// tidak banjir.
+fn log_allowed_navigation(url: &Url) {
+  let host = url.host_str().unwrap_or("");
+  let is_muse = host == "muse.ai" || host.ends_with(".muse.ai");
+  if !is_muse && matches!(url.scheme(), "https" | "http") {
+    download_log(&format!("navigasi diizinkan {}", url_scheme_host(url)));
+  }
+}
+
 fn notify_notice(mgr: &Arc<AppManager>, app: &AppHandle, msg: String) {
   let mgr_c = Arc::clone(mgr);
   let app_c = app.clone();
@@ -541,7 +554,9 @@ fn open_account_popup(
     let app_nav = app.clone();
     move |u| {
       let allowed = popup_url_allowed(u);
-      if !allowed {
+      if allowed {
+        log_allowed_navigation(u);
+      } else {
         notify_blocked_navigation(&mgr_nav, &app_nav, u);
       }
       allowed
@@ -1353,7 +1368,9 @@ impl AppManager {
       // bisa diarahkan keluar jalur aman/proxy dan user tahu sebabnya.
       .on_navigation(move |u| {
         let allowed = popup_url_allowed(u);
-        if !allowed {
+        if allowed {
+          log_allowed_navigation(u);
+        } else {
           notify_blocked_navigation(&mgr_nav, &app_nav, u);
         }
         allowed
