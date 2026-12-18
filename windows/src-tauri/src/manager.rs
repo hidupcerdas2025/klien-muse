@@ -193,8 +193,8 @@ fn install_bridge_auth_handler(
         let user_w: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
         let pass_w: Vec<u16> = password.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-          response.SetUserName(&PCWSTR::from_raw(user_w.as_ptr()))?;
-          response.SetPassword(&PCWSTR::from_raw(pass_w.as_ptr()))?;
+          response.SetUserName(PCWSTR::from_raw(user_w.as_ptr()))?;
+          response.SetPassword(PCWSTR::from_raw(pass_w.as_ptr()))?;
         }
         Ok(())
       },
@@ -392,6 +392,7 @@ fn open_account_popup(
   // Daftarkan sebelum build supaya evict/hapus akun yang terjadi
   // bersamaan tetap menemukan dan menutup popup ini.
   register_popup(&popups, &account_id, &label);
+  let browser_args = account_browser_args(proxy_url.as_ref());
   let mut builder = tauri::WebviewWindowBuilder::new(
     app,
     label.clone(),
@@ -407,7 +408,7 @@ fn open_account_popup(
   .window_features(features)
   // Argumen sama persis dengan webview akun (autoplay + proxy) agar
   // environment WebView2 popup konsisten dengan opener-nya.
-  .additional_browser_args(account_browser_args(proxy_url.as_ref()))
+  .additional_browser_args(&browser_args)
   .on_permission_request(|_wv, kind| media_permission_response(kind))
   .on_navigation(|u| popup_url_allowed(u))
   .on_document_title_changed(|window, title| {
@@ -1170,8 +1171,9 @@ impl AppManager {
     // Argumen browser: izinkan autoplay pratinjau video chat, dengan
     // argumen bawaan wry + --proxy-server ditulis ulang (lihat
     // account_browser_args) supaya proxy/jembatan tidak hilang.
+    let browser_args = account_browser_args(effective_proxy.as_ref());
     builder = builder
-      .additional_browser_args(account_browser_args(effective_proxy.as_ref()))
+      .additional_browser_args(&browser_args)
       .on_permission_request(|_wv, kind| media_permission_response(kind))
       // Navigasi webview akun dibatasi seperti popup: https, about:blank,
       // blob, dan data media saja. http/file/skema lain ditolak supaya
