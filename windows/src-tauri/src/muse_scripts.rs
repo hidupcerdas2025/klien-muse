@@ -208,6 +208,18 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       let candidateBlobAt = 0;
       let saveInflight = 0;
       let watchdogTimer = null;
+      // Jalur baru sesudah log penampil 11:16 UTC: penampil situs
+      // sendiri tidak membuat elemen video (media hanya img blob,
+      // More/Share disabled dari situs), jadi klik penampil buntu.
+      // Yang ditangkap sekarang adalah respons fetch/XHR situs
+      // sesudah klik Save: URL unduhan/media di dalamnya diunduh di
+      // webview akun yang sama (proxy/jembatan akun, tanpa fallback
+      // IP PC); struktur respons dicatat aman (kunci + skema/host +
+      // ekstensi, tanpa URL bertoken penuh) bila URL tidak ada.
+      let saveResponseUrls = [];
+      let saveCapturePending = 0;
+      let candidateFileBase = '';
+      let internalFetchDepth = 0;
       const schemeHost = (u) => {
         try { const x = new URL(String(u || ''), location.href); return x.protocol + '//' + (x.hostname || ''); }
         catch (_) { return String(u || '').split(':')[0] + ':'; }
@@ -679,16 +691,174 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         return confident;
       };
 
+
+      const sanitizeFileBase = (name) => String(name || '')
+        .replace(/\.[a-z0-9]{2,5}$/i, '')
+        .replace(/[\\/:*?"<>|]+/g, '-')
+        .replace(/[. ]+$/g, '').trim().slice(0, 80);
+      // Nama berkas dari tombol "View <nama>" di strip penampil/chat
+      // (log: "View kaaba-malam-vertikal-10s."). Pilih yang paling
+      // dekat thumbnail kandidat/titik klik supaya tidak tertukar
+      // dengan media lain di strip yang sama.
+      const captureViewFileName = (ev) => {
+        try {
+          const px = ev && ev.clientX || 0; const py = ev && ev.clientY || 0;
+          let best = ''; let bestDist = Infinity;
+          document.querySelectorAll('button, [role="button"], a').forEach((b) => {
+            const label = String(b.getAttribute('aria-label') || '').trim();
+            const m = /^view\s+(.+)$/i.exec(label);
+            if (!m) return;
+            const base = sanitizeFileBase(m[1]);
+            if (!base || base.length < 3) return;
+            const r = b.getBoundingClientRect();
+            const dist = Math.hypot(r.left + r.width / 2 - px, r.top + r.height / 2 - py);
+            if (dist < bestDist) { bestDist = dist; best = base; }
+          });
+          if (best) {
+            candidateFileBase = best;
+            slog('nama berkas dari tombol View: ' + best);
+          }
+        } catch (_) {}
+      };
+      const responseUrlScore = (url, keyHint) => {
+        const u = String(url || '');
+        const key = String(keyHint || '').toLowerCase();
+        let score = 0;
+        if (/\.(mp4|webm|mov|m4v|mpg|mpeg)(\?|#|$)/i.test(u)) score += 50;
+        if (/\.m3u8(\?|#|$)/i.test(u)) score += 35;
+        if (/(download|media|video|file|source|playback|signed|attachment)/.test(key)) score += 30;
+        else if (/(url|href|link|src)/.test(key)) score += 10;
+        try {
+          const h = new URL(u, location.href).hostname.toLowerCase();
+          if (h && h !== 'muse.ai' && !h.endsWith('.muse.ai')) score += 10;
+          if (/(cdn|storage|media|files|video)/.test(h)) score += 10;
+        } catch (_) {}
+        if (/\.(jpg|jpeg|png|webp|gif|avif|svg)(\?|#|$)/i.test(u)) score -= 80;
+        if (/\.(js|css|woff2?|ico)(\?|#|$)/i.test(u)) score -= 80;
+        return score;
+      };
+      // Pindai teks respons (JSON/RSC) mencari URL media/unduhan dan
+      // catat struktur aman: kunci-kunci + skema/host/ekstensi URL,
+      // TIDAK PERNAH URL penuh bertoken/kredensial/isi berkas.
+      const collectSaveResponseUrls = (text, sourceLabel) => {
+        try {
+          const raw = String(text || '').slice(0, 2000000);
+          const unescaped = raw.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+          const keys = [];
+          const found = new Map();
+          const addUrl = (url, keyHint) => {
+            try {
+              const abs = new URL(String(url), location.href).href;
+              if (!/^https?:/i.test(abs)) return;
+              const score = responseUrlScore(abs, keyHint);
+              const prev = found.get(abs);
+              if (!prev || score > prev.score) {
+                found.set(abs, { url: abs, key: String(keyHint || ''), score });
+              }
+            } catch (_) {}
+          };
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) {}
+          if (parsed && typeof parsed === 'object') {
+            const walk = (node, path, depth) => {
+              if (!node || depth > 5 || keys.length > 60) return;
+              if (Array.isArray(node)) {
+                node.slice(0, 20).forEach((v, i) => walk(v, path + '[' + i + ']', depth + 1));
+                return;
+              }
+              if (typeof node === 'object') {
+                Object.keys(node).slice(0, 40).forEach((k) => {
+                  const p2 = path ? path + '.' + k : k;
+                  if (keys.length < 60) keys.push(p2);
+                  walk(node[k], p2, depth + 1);
+                });
+                return;
+              }
+              if (typeof node === 'string') {
+                const key = path.split('.').pop() || '';
+                if (/^https?:\/\//i.test(node)) addUrl(node, key);
+                else if (/^\//.test(node)
+                  && /(download|media|video|file|attachment)/i.test(node + ' ' + key)) {
+                  addUrl(node, key);
+                }
+              }
+            };
+            walk(parsed, '', 0);
+          } else {
+            const keyRe = /"([A-Za-z0-9_]{2,40})"\s*:/g;
+            let km;
+            while ((km = keyRe.exec(raw)) !== null && keys.length < 40) {
+              if (!keys.includes(km[1])) keys.push(km[1]);
+            }
+          }
+          const urlRe = /https?:\/\/[^\s"'<>\\\)\]]+/g;
+          let um;
+          while ((um = urlRe.exec(unescaped)) !== null) {
+            addUrl(um[0].replace(/[.,;]+$/, ''), '');
+          }
+          const ranked = Array.from(found.values())
+            .sort((a, b) => b.score - a.score).slice(0, 8);
+          ranked.forEach((r) => {
+            if (!saveResponseUrls.some((x) => x.url === r.url)) {
+              saveResponseUrls.push({ url: r.url, key: r.key, score: r.score, at: Date.now() });
+            }
+          });
+          saveResponseUrls.sort((a, b) => b.score - a.score);
+          slog('respons Save ' + sourceLabel + ' kunci=['
+            + keys.slice(0, 40).join(',') + '] urlDitemukan=' + ranked.length
+            + (ranked.length ? ' [' + ranked.map((r) => (r.key || '?') + ' '
+              + schemeHost(r.url) + ' skor=' + r.score).join(' | ') + ']' : ''));
+        } catch (err) {
+          slog('pindai respons Save gagal: ' + String(err && err.message || err));
+        }
+      };
+      // Tangkap salinan respons fetch situs sesudah Save tanpa
+      // mengganggu respons asli yang dibaca situs (clone).
+      const captureSaveFetchResponse = async (resp, url, method) => {
+        saveCapturePending++;
+        try {
+          const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+          const len = Number(resp.headers.get('content-length') || 0);
+          if (/^video\/|application\/octet-stream/.test(ct)) {
+            const blob = await resp.clone().blob();
+            slog('respons Save ' + method + ' ' + schemeHost(url)
+              + ' blob tipe=' + (blob.type || ct) + ' ukuran=' + blob.size);
+            if (blob.size > 20000
+              && (!candidateExpectVideo || /^video\/|octet-stream/i.test(blob.type || ct))) {
+              candidateBlob = blob; candidateBlobAt = Date.now();
+            }
+            return;
+          }
+          if (!/(json|text\/plain|text\/html|application\/x-ndjson)/.test(ct)) return;
+          if (len > 5000000) {
+            slog('respons Save ' + method + ' ' + schemeHost(url)
+              + ' terlalu besar untuk dipindai ukuran=' + len);
+            return;
+          }
+          const text = await resp.clone().text();
+          collectSaveResponseUrls(text, method + ' ' + schemeHost(url)
+            + ' tipe=' + ct.split(';')[0] + ' ukuran=' + text.length);
+        } catch (err) {
+          slog('tangkap respons Save gagal ' + schemeHost(url) + ': '
+            + String(err && err.message || err));
+        } finally {
+          saveCapturePending = Math.max(0, saveCapturePending - 1);
+        }
+      };
       // Unduh satu URL media di webview akun ini: fetch keluar lewat
       // proxy/jembatan akun yang sama, gagal berhenti dengan error
       // yang jadi notice — TANPA fallback IP PC/rumah.
-      const downloadMediaUrl = async (url, expectVideo) => {
-        const fallbackName = expectVideo ? 'muse-video.mp4' : 'muse-image.jpg';
+      const downloadMediaUrl = async (url, expectVideo, preferredBase) => {
+        const fallbackName = (preferredBase || (expectVideo ? 'muse-video' : 'muse-image'))
+          + (expectVideo ? '.mp4' : '.jpg');
         if (String(url).startsWith('blob:') || String(url).startsWith('data:')) {
           triggerDownload(url, fallbackName);
           return;
         }
-        const resp = await fetch(url, { credentials: 'include' });
+        internalFetchDepth++;
+        let resp;
+        try { resp = await fetch(url, { credentials: 'include' }); }
+        finally { internalFetchDepth--; }
         const ct = resp.headers.get('content-type') || '';
         const cd = resp.headers.get('content-disposition') || '';
         slog('watchdog fetch ' + schemeHost(url) + ' status=' + resp.status
@@ -698,8 +868,20 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           throw new Error('hasil unduhan ternyata gambar (' + ct
             + '), bukan video; dibatalkan agar tidak menyimpan poster');
         }
+        if (expectVideo && /(json|text\/html)/i.test(ct)) {
+          throw new Error('URL respons Save mengembalikan ' + ct
+            + ', bukan berkas video');
+        }
         const blob = await resp.blob();
-        saveBlob(blob, nameForType(fileNameFrom(url, cd, fallbackName), ct, fallbackName));
+        slog('unduhan URL respons Save tipe=' + (blob.type || ct)
+          + ' ukuran=' + blob.size);
+        if (expectVideo && blob.size <= 20000) {
+          throw new Error('hasil unduhan terlalu kecil (' + blob.size
+            + ' byte) untuk video; dibatalkan');
+        }
+        saveBlob(blob, nameForType(
+          preferredBase ? preferredBase + '.mp4'
+            : fileNameFrom(url, cd, fallbackName), ct || blob.type, fallbackName));
       };
       // Konteks video tetapi sumbernya tidak ada di DOM chat (video
       // hanya thumbnail img blob): buka penampil media dari thumbnail
@@ -1014,16 +1196,19 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             } else {
               pickCandidateMedia(el, ev, label);
             }
+            captureViewFileName(ev);
             if (/^save$|download|simpan|unduh/i.test(label)) {
               lastSaveClickAt = Date.now();
               savePathwayAt = 0;
               candidateBlob = null;
+              saveResponseUrls = [];
               if (watchdogTimer) clearTimeout(watchdogTimer);
               const clickedAt = lastSaveClickAt;
               const check = () => {
                 if (clickedAt !== lastSaveClickAt) return;
                 if (savePathwayAt >= clickedAt) return;
-                if (saveInflight > 0 && Date.now() - clickedAt < 15000) {
+                if ((saveInflight > 0 || saveCapturePending > 0)
+                  && Date.now() - clickedAt < 15000) {
                   slog('watchdog: permintaan situs masih berjalan, menunggu');
                   watchdogTimer = setTimeout(check, 3000);
                   return;
@@ -1034,30 +1219,50 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                     if (candidateBlob && candidateBlobAt >= clickedAt
                       && (!candidateBlob.type || /video|octet-stream/i.test(candidateBlob.type))
                       && candidateBlob.size > 20000) {
-                      saveBlob(candidateBlob,
-                        nameForType('muse-video', candidateBlob.type, 'muse-video.mp4'));
+                      saveBlob(candidateBlob, nameForType(
+                        candidateFileBase || 'muse-video', candidateBlob.type,
+                        'muse-video.mp4'));
                       return;
                     }
-                    if (!candidateMediaUrl && candidateExpectVideo) {
-                      const viewerSrc = await tryOpenViewerForVideo();
-                      if (viewerSrc) {
-                        try { await downloadMediaUrl(viewerSrc, true); }
-                        finally { await closeViewer(); }
+                    // Jalur utama baru: URL unduhan/media dari respons
+                    // fetch/XHR situs sesudah klik Save. Penampil tidak
+                    // dibuka lagi (log 11:16 UTC: penampil situs tidak
+                    // membuat elemen video, More/Share disabled).
+                    const respUrls = saveResponseUrls
+                      .filter((r) => r.at >= clickedAt && r.score >= 30
+                        && !/\.m3u8(\?|#|$)/i.test(r.url))
+                      .slice(0, 3);
+                    let respErr = null;
+                    for (const r of respUrls) {
+                      try {
+                        slog('watchdog mencoba URL respons Save kunci='
+                          + (r.key || '?') + ' ' + schemeHost(r.url)
+                          + ' skor=' + r.score);
+                        await downloadMediaUrl(r.url, candidateExpectVideo,
+                          candidateFileBase);
                         return;
+                      } catch (err) {
+                        respErr = err;
+                        slog('URL respons Save gagal ' + schemeHost(r.url)
+                          + ': ' + String(err && err.message || err));
                       }
                     }
+                    if (respErr && !candidateMediaUrl) throw respErr;
                     if (!candidateMediaUrl) {
                       throw new Error(candidateExpectVideo
                         ? 'konteksnya video tetapi sumber video tidak ditemukan '
-                          + '(kandidat tercatat di log), unduhan dibatalkan agar '
+                          + 'di respons Save maupun halaman (kunci respons dan '
+                          + 'kandidat tercatat di log), unduhan dibatalkan agar '
                           + 'tidak menyimpan gambar poster/thumbnail'
                         : candidateUncertain
                           ? 'media yang mau disimpan tidak yakin (kandidat tercatat di log), '
                             + 'unduhan dibatalkan agar tidak menyimpan berkas yang salah'
                           : 'media tidak ditemukan di halaman');
                     }
-                    const fallbackName = candidateMediaKind === 'img'
-                      ? 'muse-image.jpg' : 'muse-video.mp4';
+                    const fallbackName = candidateFileBase
+                      ? candidateFileBase + (candidateMediaKind === 'img' ? '.jpg' : '.mp4')
+                      : candidateMediaKind === 'img'
+                        ? 'muse-image.jpg' : 'muse-video.mp4';
                     if (candidateMediaUrl.startsWith('blob:') || candidateMediaUrl.startsWith('data:')) {
                       triggerDownload(candidateMediaUrl, fallbackName);
                       return;
@@ -1065,7 +1270,11 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                     // Fetch di webview akun ini: keluar lewat
                     // proxy/jembatan akun yang sama. Gagal = berhenti
                     // dengan notice, TANPA fallback IP rumah.
-                    const resp = await fetch(candidateMediaUrl, { credentials: 'include' });
+                    internalFetchDepth++;
+                    let resp;
+                    try {
+                      resp = await fetch(candidateMediaUrl, { credentials: 'include' });
+                    } finally { internalFetchDepth--; }
                     const ct = resp.headers.get('content-type') || '';
                     const cd = resp.headers.get('content-disposition') || '';
                     slog('watchdog fetch ' + schemeHost(candidateMediaUrl)
@@ -1149,7 +1358,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         window.fetch = function (input, init) {
           const url = typeof input === 'string' ? input : (input && input.url) || '';
           const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-          const watch = inSaveWindow();
+          const watch = inSaveWindow() && internalFetchDepth === 0;
           if (watch) { saveInflight++; slog('fetch sesudah Save ' + method + ' ' + schemeHost(url)); }
           const p = origFetch2(input, init);
           if (watch) p.then((resp) => {
@@ -1159,6 +1368,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                 + ' tipe=' + (resp.headers.get('content-type') || '')
                 + ' disposition=' + Boolean(resp.headers.get('content-disposition')));
             } catch (_) {}
+            if (resp && resp.ok) captureSaveFetchResponse(resp, url, method);
           }).catch((err) => {
             saveInflight = Math.max(0, saveInflight - 1);
             slog('fetch gagal ' + schemeHost(url) + ': ' + String(err && err.message || err));
@@ -1184,6 +1394,26 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                 slog('XHR selesai ' + schemeHost(this.__museSaveUrl) + ' status=' + this.status
                   + ' tipe=' + (this.getResponseHeader('content-type') || '')
                   + ' disposition=' + Boolean(this.getResponseHeader('content-disposition')));
+                if (this.status >= 200 && this.status < 300) {
+                  const rt = this.responseType;
+                  if ((rt === '' || rt === 'text') && typeof this.responseText === 'string') {
+                    collectSaveResponseUrls(this.responseText,
+                      'XHR ' + this.__museSaveMethod + ' '
+                      + schemeHost(this.__museSaveUrl)
+                      + ' ukuran=' + this.responseText.length);
+                  } else if (rt === 'json' && this.response) {
+                    collectSaveResponseUrls(JSON.stringify(this.response),
+                      'XHR ' + this.__museSaveMethod + ' '
+                      + schemeHost(this.__museSaveUrl));
+                  } else if (rt === 'blob' && this.response
+                    && this.response.size > 20000
+                    && (!candidateExpectVideo
+                      || /^video\/|octet-stream/i.test(this.response.type || ''))) {
+                    candidateBlob = this.response; candidateBlobAt = Date.now();
+                    slog('XHR blob sesudah Save tipe=' + (this.response.type || '')
+                      + ' ukuran=' + this.response.size);
+                  }
+                }
               } catch (_) {}
             });
           }
@@ -1197,7 +1427,10 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           try {
             if (inSaveWindow() && obj && typeof obj === 'object' && 'size' in obj) {
               slog('createObjectURL sesudah Save tipe=' + (obj.type || '') + ' ukuran=' + obj.size);
-              if (String(obj.type || '').startsWith('video/') || obj.size > 100000) {
+              const bt = String(obj.type || '');
+              if (obj.size > 20000 && (candidateExpectVideo
+                ? (/^video\//i.test(bt) || /octet-stream/i.test(bt) || bt === '')
+                : true)) {
                 candidateBlob = obj; candidateBlobAt = Date.now();
               }
             }
