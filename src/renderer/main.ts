@@ -614,6 +614,32 @@ function esc(s: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
+function removeToastOverlay(): void {
+  document.getElementById("toast-overlay")?.remove();
+}
+
+// Toast di atas modal: elemen overlay terpisah di body (z-index di atas
+// backdrop modal) yang diperbarui langsung di DOM, supaya showToast saat
+// modal terbuka tidak me-render ulang modal dan input modal tidak hilang.
+function showToastOverlay(): void {
+  if (!localToast) return;
+  let el = document.getElementById("toast-overlay");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast-overlay";
+    document.body.appendChild(el);
+  }
+  el.className = `toast-overlay ${localToast.isError ? "error" : ""}`;
+  el.setAttribute("role", "status");
+  el.innerHTML = `<span class="toast-overlay-text">${esc(localToast.text)}</span><button type="button" class="toast-overlay-close" aria-label="Close">${ICO.close}</button>`;
+  el.querySelector<HTMLButtonElement>(".toast-overlay-close")?.addEventListener("click", () => {
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = null;
+    localToast = null;
+    removeToastOverlay();
+  });
+}
+
 function showToast(text: string, isError = false): void {
   const resolvedToastLang = resolveLang(languagePref);
   const displayText =
@@ -626,9 +652,16 @@ function showToast(text: string, isError = false): void {
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     localToast = null;
-    render();
+    removeToastOverlay();
+    // Modal masih terbuka: cukup hapus overlay, jangan render ulang modal.
+    if (!modal && confirmModalPending === 0) render();
   }, 4500);
-  render();
+  if (modal || confirmModalPending > 0) {
+    showToastOverlay();
+  } else {
+    removeToastOverlay();
+    render();
+  }
 }
 
 function applyTheme(): void {
@@ -713,16 +746,20 @@ function summarizeDownloads(items: DownloadItemRecord[] | undefined) {
     ? `${formatDownloadSize(received)} / ${formatDownloadSize(total)}`
     : received > 0
       ? `${formatDownloadSize(received)}`
-      : "准备中…";
+      : tri("准备中…", "Preparing…", "Menyiapkan…");
   return { list, active, done, received, total, hasKnownTotal, pct, metaText };
 }
 
 function renderSidebarDownloadPill(): string {
   const summary = summarizeDownloads(snapshot?.downloads);
   if (summary.active.length > 0) {
-    const label = `${summary.active.length} 个文件`;
+    const label = tri(
+      `${summary.active.length} 个文件`,
+      `${summary.active.length} file(s)`,
+      `${summary.active.length} berkas`
+    );
     return `
-      <button class="dl-pill" id="btn-open-downloads-modal" title="查看下载进度与文件">
+      <button class="dl-pill" id="btn-open-downloads-modal" title="${tri("查看下载进度与文件", "View download progress and files", "Lihat progres dan berkas unduhan")}">
         <span class="dl-pill-count">${esc(label)}</span>
         <span class="dl-pill-meta" data-dl-pill-meta="1">${esc(summary.metaText)}</span>
         <span class="dl-pill-chev" aria-hidden="true">
@@ -737,9 +774,9 @@ function renderSidebarDownloadPill(): string {
   if (summary.done.length > 0) {
     const latest = summary.done[0];
     return `
-      <button class="dl-pill done" id="btn-open-downloads-modal" title="查看最近下载的文件">
+      <button class="dl-pill done" id="btn-open-downloads-modal" title="${tri("查看最近下载的文件", "View recently downloaded files", "Lihat berkas yang baru diunduh")}">
         <span class="dl-pill-dot"></span>
-        <span class="dl-pill-count">已保存 ${summary.done.length} 个</span>
+        <span class="dl-pill-count">${tri(`已保存 ${summary.done.length} 个`, `Saved ${summary.done.length}`, `Tersimpan ${summary.done.length}`)}</span>
         <span class="dl-pill-meta">${esc(latest.filename)}</span>
         <span class="dl-pill-chev" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
@@ -1095,7 +1132,9 @@ function modKeyLabel(): string {
 }
 
 function revealInFolderLabel(): string {
-  return isWinPlatform() ? "在资源管理器中显示" : "在访达中显示";
+  return isWinPlatform()
+    ? tri("在资源管理器中显示", "Show in Explorer", "Tampilkan di Explorer")
+    : tri("在访达中显示", "Show in Finder", "Tampilkan di Finder");
 }
 
 function renderSidebar(): string {
@@ -2410,7 +2449,7 @@ function renderModal(): string {
     const hasFinished = items.some((d) => d.status !== "downloading");
     const rowsHtml =
       items.length === 0
-        ? `<div class="hint-text" style="padding:20px 0;text-align:center">当前没有下载记录</div>`
+        ? `<div class="hint-text" style="padding:20px 0;text-align:center">${tri("当前没有下载记录", "No downloads yet", "Belum ada unduhan")}</div>`
         : items
             .map((d) => {
               const isDl = d.status === "downloading";
@@ -2421,12 +2460,12 @@ function renderModal(): string {
               const meta = isDl
                 ? hasTot
                   ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
-                  : `${formatDownloadSize(d.receivedBytes)} · 下载中…`
+                  : `${formatDownloadSize(d.receivedBytes)} · ${tri("下载中…", "Downloading…", "Mengunduh…")}`
                 : isDone
-                  ? `已保存 · ${formatDownloadSize(d.totalBytes || d.receivedBytes)}`
+                  ? `${tri("已保存", "Saved", "Tersimpan")} · ${formatDownloadSize(d.totalBytes || d.receivedBytes)}`
                   : isErr
-                    ? `下载失败：${d.error || "未知错误"}`
-                    : "已取消";
+                    ? `${tri("下载失败", "Download failed", "Unduhan gagal")}: ${d.error || tri("未知错误", "unknown error", "error tidak diketahui")}`
+                    : tri("已取消", "Canceled", "Dibatalkan");
               return `
                 <div class="dl-modal-item" data-dl-item-id="${esc(d.id)}">
                   <div class="dl-modal-item-top">
@@ -2437,7 +2476,7 @@ function renderModal(): string {
                     <div class="dl-modal-item-ops">
                       ${
                         isDl
-                          ? `<button class="btn xs" data-cancel-download="${esc(d.id)}">取消</button>`
+                          ? `<button class="btn xs" data-cancel-download="${esc(d.id)}">${tri("取消", "Cancel", "Batalkan")}</button>`
                           : isDone
                             ? `<button class="btn xs primary" data-reveal-download="${esc(d.path)}">${revealInFolderLabel()}</button>`
                             : ""
@@ -2465,9 +2504,9 @@ function renderModal(): string {
             <div class="dl-modal-list">${rowsHtml}</div>
           </div>
           <div class="modal-foot">
-            ${hasFinished ? `<button class="btn" id="btn-clear-downloads">清空已完成</button>` : ""}
-            <button class="btn" id="btn-open-downloads-dir">打开下载文件夹</button>
-            <button class="btn primary" id="btn-cancel-modal">关闭</button>
+            ${hasFinished ? `<button class="btn" id="btn-clear-downloads">${tri("清空已完成", "Clear finished", "Bersihkan yang selesai")}</button>` : ""}
+            <button class="btn" id="btn-open-downloads-dir">${tri("打开下载文件夹", "Open downloads folder", "Buka folder unduhan")}</button>
+            <button class="btn primary" id="btn-cancel-modal">${tri("关闭", "Close", "Tutup")}</button>
           </div>
         </div>
       </div>
@@ -2635,8 +2674,23 @@ function renderModal(): string {
   if (modal.kind === "group_production") {
     const pm = modal;
     const grp = snapshot.groupChats.find((x) => x.id === pm.groupId);
-    const members = (grp?.members || []).map((m) => ({ key: m, name: resolveMemberName(m) }));
     const cfg = pm.config;
+    // Pekerja terpilih dirender dulu sesuai urutan cfg.workerMembers
+    // supaya urutan rotasi yang tersimpan tidak berubah saat modal
+    // dibuka/disimpan ulang; anggota belum terpilih menyusul.
+    const memberOrder = new Map<string, number>(
+      cfg.workerMembers.map((w, idx): [string, number] => [memberId(w), idx])
+    );
+    const members = (grp?.members || [])
+      .map((m, idx) => ({ key: m, name: resolveMemberName(m), idx }))
+      .sort((a, b) => {
+        const ao = memberOrder.get(memberId(a.key));
+        const bo = memberOrder.get(memberId(b.key));
+        if (ao !== undefined && bo !== undefined) return ao - bo;
+        if (ao !== undefined) return -1;
+        if (bo !== undefined) return 1;
+        return a.idx - b.idx;
+      });
     const sbId = cfg.storyboardMember ? memberId(cfg.storyboardMember) : "";
     return `
       <div class="${modalBackdropCls}" id="modal-backdrop">
@@ -3260,6 +3314,7 @@ function renderLockScreen(): string {
 }
 
 function render(): void {
+  if (!modal && confirmModalPending === 0) removeToastOverlay();
   applyTheme();
   applyDynamicAvatarAccent();
   const root = document.getElementById("app");
@@ -3625,7 +3680,7 @@ function bindEvents(): void {
           await runAction(() => api.updateSettings({ theme: isDark ? "light" : "dark" }));
         } else if (act === "lang") {
           const curCmdLang = resolveLang(languagePref);
-          languagePref = curCmdLang === "zh-CN" ? "en-US" : curCmdLang === "en-US" ? "id-ID" : "zh-CN";
+          languagePref = curCmdLang === "en-US" ? "id-ID" : "en-US";
           saveLanguagePref(languagePref);
           render();
         } else if (act === "lock") {
@@ -4080,16 +4135,24 @@ function bindEvents(): void {
     )
       .map((el) => parseMember(el.dataset.prodWorker || ""))
       .filter((m): m is MemberKey => Boolean(m));
+    // Angka dibulatkan + di-clamp sebelum dikirim: target desimal
+    // (mis. 2.5) tidak boleh menggagalkan penyimpanan konfigurasi.
+    const clampInt = (raw: string, fallback: number, min: number, max: number): number => {
+      if (!raw.trim()) return fallback;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, Math.round(n)));
+    };
     const config: GroupProductionConfig = {
       enabled: checked("m-prod-enabled"),
       scheduleEnabled: checked("m-prod-schedule"),
       startTime: val("m-prod-start-time") || "07:00",
-      dailyTarget: Number(val("m-prod-target")) || 5,
+      dailyTarget: clampInt(val("m-prod-target"), 5, 1, 100),
       storyboardMember: parseMember(val("m-prod-storyboard")),
       workerMembers: workers,
-      quotaThresholdPercent: Number(val("m-prod-quota")) || 92,
-      turnTimeoutMins: Number(val("m-prod-timeout")) || 30,
-      maxAttemptsPerItem: Number(val("m-prod-attempts")) || 3,
+      quotaThresholdPercent: clampInt(val("m-prod-quota"), 92, 1, 100),
+      turnTimeoutMins: clampInt(val("m-prod-timeout"), 30, 1, 240),
+      maxAttemptsPerItem: clampInt(val("m-prod-attempts"), 3, 1, 10),
       driveFolder: val("m-prod-folder").trim(),
       storyboardTask: val("m-prod-sb-task").trim(),
       videoTask: val("m-prod-video-task").trim(),
@@ -5181,7 +5244,7 @@ function patchDownloadProgressInPlace(next: ManagerSnapshot): boolean {
     if (itemMeta) {
       itemMeta.textContent = hasTot
         ? `${formatDownloadSize(d.receivedBytes)} / ${formatDownloadSize(d.totalBytes)} (${pct}%)`
-        : `${formatDownloadSize(d.receivedBytes)} · 下载中…`;
+        : `${formatDownloadSize(d.receivedBytes)} · ${tri("下载中…", "Downloading…", "Mengunduh…")}`;
     }
     const itemBar = document.querySelector<HTMLElement>(`[data-dl-item-bar="${d.id}"]`);
     if (itemBar) {

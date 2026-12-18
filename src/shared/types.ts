@@ -396,6 +396,7 @@ export interface SyncImportSummary {
   mergedExternalAgents: number;
   mergedSkills: number;
   mergedPlugins: number;
+  notes?: string[];
 }
 
 export interface WebDavTestResult {

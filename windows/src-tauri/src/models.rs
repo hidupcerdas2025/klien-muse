@@ -905,6 +905,10 @@ pub struct SyncImportSummary {
   pub merged_external_agents: usize,
   pub merged_skills: usize,
   pub merged_plugins: usize,
+  /// Catatan penolakan/peringatan impor (mis. proxy/timezone backup yang
+  /// tidak valid dan tidak dipasang apa adanya).
+  #[serde(default)]
+  pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

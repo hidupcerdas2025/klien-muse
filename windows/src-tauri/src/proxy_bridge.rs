@@ -36,8 +36,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 // tanpa kredensial proxy dan tanpa isi lalu lintas. Dipakai membuktikan
 // apakah koneksi WebSocket (CONNECT ke host wss) benar-benar lewat dan
 // tahan lama saat kirim chat tidak bereaksi.
+static BRIDGE_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn bridge_log(line: String) {
+  let _guard = BRIDGE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
   let path = std::env::temp_dir().join("muse-switcher-bridge.log");
+  // Rotasi sederhana: log diagnostik tidak boleh tumbuh tanpa batas.
+  if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+    let _ = std::fs::OpenOptions::new()
+      .write(true)
+      .truncate(true)
+      .open(&path);
+  }
   if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
     let _ = writeln!(f, "{line}");
   }
@@ -70,6 +80,15 @@ pub struct BridgeHandle {
 
 impl BridgeHandle {
   pub fn shutdown(self) {
+    self.shutdown_flag.store(true, Ordering::SeqCst);
+    self.shutdown_notify.notify_waiters();
+  }
+}
+
+impl Drop for BridgeHandle {
+  // Handle yang terbuang tanpa shutdown() eksplisit (jalur error, akun
+  // dihapus, dsb.) tetap harus mematikan listener + koneksi berjalan.
+  fn drop(&mut self) {
     self.shutdown_flag.store(true, Ordering::SeqCst);
     self.shutdown_notify.notify_waiters();
   }
@@ -116,7 +135,13 @@ fn upstream_from_url(px: &Url) -> Option<Upstream> {
   if username.is_empty() && password.is_empty() {
     return None; // tanpa autentikasi: perilaku lama (proxy_url langsung)
   }
-  let host = px.host_str()?.to_string();
+  // host_str() URL IPv6 berbentuk "[::1]"; TcpStream::connect butuh
+  // host tanpa kurung siku.
+  let host = px
+    .host_str()?
+    .trim_start_matches('[')
+    .trim_end_matches(']')
+    .to_string();
   match scheme.as_str() {
     "socks5" | "socks5h" => Some(Upstream::Socks5 {
       host,
@@ -259,7 +284,7 @@ async fn handle_client(
       return reply_error(&mut client, "400 Bad Request").await;
     };
     let started = Instant::now();
-    let mut remote = match connect_upstream(&upstream, &host, port).await {
+    let (mut remote, upstream_rest) = match connect_upstream(&upstream, &host, port).await {
       Ok(s) => s,
       Err(e) => {
         bridge_log(format!("CONNECT {host}:{port} GAGAL upstream: {e}"));
@@ -277,6 +302,11 @@ async fn handle_client(
     if !rest.is_empty() {
       remote.write_all(&rest).await?;
     }
+    // Byte sisa dari respons CONNECT proxy HTTP (mis. awal ServerHello
+    // TLS yang sudah terlanjur terbaca) wajib diteruskan ke klien.
+    if !upstream_rest.is_empty() {
+      client.write_all(&upstream_rest).await?;
+    }
     let res = relay(&mut client, &mut remote, &signal).await;
     bridge_log(format!(
       "CONNECT {host}:{port} selesai {:?} hasil={}",
@@ -284,16 +314,23 @@ async fn handle_client(
       if res.is_ok() { "ok" } else { "error" }
     ));
     res
-  } else if target.starts_with("http://") || target.starts_with("https://") {
+  } else if target.to_ascii_lowercase().starts_with("https://") {
+    // HTTPS bentuk absolute-URI tidak bisa diteruskan sebagai HTTP biasa
+    // (isinya TLS); paksa klien memakai CONNECT.
+    reply_error(&mut client, "400 Bad Request").await
+  } else if target.to_ascii_lowercase().starts_with("http://") {
     // Permintaan HTTP biasa bentuk absolute-URI dari WebView.
     let Ok(url) = Url::parse(&target) else {
       return reply_error(&mut client, "400 Bad Request").await;
     };
-    let Some(host) = url.host_str().map(str::to_string) else {
+    let Some(host) = url
+      .host_str()
+      .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+    else {
       return reply_error(&mut client, "400 Bad Request").await;
     };
     let port = url.port_or_known_default().unwrap_or(80);
-    let mut remote = match connect_upstream(&upstream, &host, port).await {
+    let (mut remote, upstream_rest) = match connect_upstream(&upstream, &host, port).await {
       Ok(s) => s,
       Err(_) => return reply_error(&mut client, "502 Bad Gateway").await,
     };
@@ -336,6 +373,9 @@ async fn handle_client(
     if !rest.is_empty() {
       remote.write_all(&rest).await?;
     }
+    if !upstream_rest.is_empty() {
+      client.write_all(&upstream_rest).await?;
+    }
     relay(&mut client, &mut remote, &signal).await
   } else {
     reply_error(&mut client, "400 Bad Request").await
@@ -363,7 +403,10 @@ async fn connect_upstream(
   upstream: &Upstream,
   dest_host: &str,
   dest_port: u16,
-) -> std::io::Result<TcpStream> {
+) -> std::io::Result<(TcpStream, Vec<u8>)> {
+  // Tujuan IPv6 bisa datang berbentuk "[::1]"; koneksi SOCKS/authority
+  // butuh bentuk tanpa kurung (kurung ditambah lagi hanya di authority).
+  let dest_host = dest_host.trim_start_matches('[').trim_end_matches(']');
   match upstream {
     Upstream::Socks5 {
       host,
@@ -377,6 +420,7 @@ async fn connect_upstream(
       )
       .await
       .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "socks5 timeout"))?
+      .map(|stream| (stream, Vec::new()))
     }
     Upstream::Http {
       host,
@@ -404,9 +448,11 @@ async fn socks5_connect(
 ) -> std::io::Result<TcpStream> {
   let mut stream = TcpStream::connect((proxy_host, proxy_port)).await?;
   let has_auth = !username.is_empty() || !password.is_empty();
-  // Greeting: tawarkan username/password (0x02) dan tanpa auth (0x00).
+  // Greeting: bila kredensial ada, HANYA tawarkan username/password
+  // (0x02) — menawarkan no-auth (0x00) bisa membuat proxy menerima
+  // koneksi tanpa autentikasi dan akun jalan di luar identitas proxy-nya.
   if has_auth {
-    stream.write_all(&[0x05, 0x02, 0x02, 0x00]).await?;
+    stream.write_all(&[0x05, 0x01, 0x02]).await?;
   } else {
     stream.write_all(&[0x05, 0x01, 0x00]).await?;
   }
@@ -416,7 +462,7 @@ async fn socks5_connect(
     return Err(invalid("socks5 greeting"));
   }
   match greeting[1] {
-    0x00 => {}
+    0x00 if !has_auth => {}
     0x02 => {
       // RFC 1929 username/password subnegotiation.
       let user = username.as_bytes();
@@ -498,7 +544,7 @@ async fn http_proxy_connect(
   password: &str,
   dest_host: &str,
   dest_port: u16,
-) -> std::io::Result<TcpStream> {
+) -> std::io::Result<(TcpStream, Vec<u8>)> {
   let mut stream = TcpStream::connect((proxy_host, proxy_port)).await?;
   let authority = if dest_host.contains(':') {
     format!("[{dest_host}]:{dest_port}")
@@ -510,7 +556,9 @@ async fn http_proxy_connect(
     "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {creds}\r\nProxy-Connection: keep-alive\r\n\r\n"
   );
   stream.write_all(req.as_bytes()).await?;
-  let (header, _rest) = read_headers(&mut stream).await?;
+  // Byte sisa sesudah header respons CONNECT adalah awal data origin
+  // (mis. ServerHello) yang sudah terlanjur terbaca; jangan dibuang.
+  let (header, rest) = read_headers(&mut stream).await?;
   let status_line = String::from_utf8_lossy(&header)
     .lines()
     .next()
@@ -524,7 +572,7 @@ async fn http_proxy_connect(
   if !(200..300).contains(&code) {
     return Err(invalid("http proxy connect rejected"));
   }
-  Ok(stream)
+  Ok((stream, rest))
 }
 
 fn invalid(msg: &'static str) -> std::io::Error {

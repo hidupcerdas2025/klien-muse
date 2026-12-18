@@ -97,25 +97,108 @@ pub fn evaluate_account_quota(acc: &MuseAccountRecord) -> AccountQuotaEval {
   }
 }
 
+#[derive(Clone)]
+enum MentionKind {
+  All,
+  Channel(String),
+  Member(MemberKey),
+}
+
+/// Cocokkan @mention dengan batas kata dan alias terpanjang dulu:
+/// "@allocation" tidak memicu @all, "@Ani" tidak memanggil anggota "An",
+/// dan "@musefoo" bukan kanal @Muse. Mention di tengah kata (mis. alamat
+/// email) juga tidak dihitung.
 pub fn parse_at_mentions(text: &str, eligible: &[EligibleMember]) -> ParsedMentions {
-  let lower = text.to_lowercase();
-  if lower.contains("@all") || text.contains("@全体") || text.contains("@所有人") {
+  let mut candidates: Vec<(String, MentionKind)> = vec![
+    ("all".to_string(), MentionKind::All),
+    ("全体".to_string(), MentionKind::All),
+    ("所有人".to_string(), MentionKind::All),
+    ("muse".to_string(), MentionKind::Channel("muse".to_string())),
+  ];
+  for m in eligible {
+    let alias = m.alias.trim();
+    if !alias.is_empty() {
+      candidates.push((alias.to_string(), MentionKind::Member(m.key.clone())));
+    }
+  }
+  // Alias terpanjang dulu supaya yang pendek tidak mencuri awalan yang panjang.
+  candidates.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.chars().count()));
+
+  let chars: Vec<char> = text.chars().collect();
+  let mut keys: Vec<MemberKey> = Vec::new();
+  let mut channels: Vec<String> = Vec::new();
+  let mut mention_all = false;
+  let mut i = 0usize;
+  while i < chars.len() {
+    if chars[i] != '@' {
+      i += 1;
+      continue;
+    }
+    // Batas kata sebelum '@': bukan di tengah kata/alamat email.
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+      i += 1;
+      continue;
+    }
+    // Cari kecocokan terpanjang di posisi ini (boleh lebih dari satu bila
+    // panjangnya sama, mis. anggota bernama "Muse" dan kanal @Muse).
+    let mut best_len = 0usize;
+    let mut best: Vec<MentionKind> = Vec::new();
+    for (alias, kind) in &candidates {
+      let alias_chars: Vec<char> = alias.chars().collect();
+      let end = i + 1 + alias_chars.len();
+      if end > chars.len() || alias_chars.len() < best_len {
+        continue;
+      }
+      let matched = alias_chars.iter().enumerate().all(|(j, ac)| {
+        chars[i + 1 + j]
+          .to_lowercase()
+          .eq(ac.to_lowercase())
+      });
+      if !matched {
+        continue;
+      }
+      // Batas kata sesudah mention: hanya wajib bila alias berakhir huruf/
+      // angka ASCII (bahasa tanpa spasi seperti Mandarin dikecualikan).
+      let last = alias_chars[alias_chars.len() - 1];
+      if last.is_ascii_alphanumeric()
+        && end < chars.len()
+        && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+      {
+        continue;
+      }
+      if alias_chars.len() > best_len {
+        best_len = alias_chars.len();
+        best.clear();
+      }
+      best.push(kind.clone());
+    }
+    if best_len == 0 {
+      i += 1;
+      continue;
+    }
+    for kind in best {
+      match kind {
+        MentionKind::All => mention_all = true,
+        MentionKind::Channel(ch) => {
+          if !channels.contains(&ch) {
+            channels.push(ch);
+          }
+        }
+        MentionKind::Member(k) => {
+          if !keys.contains(&k) {
+            keys.push(k);
+          }
+        }
+      }
+    }
+    i += 1 + best_len;
+  }
+  if mention_all {
     return ParsedMentions {
       keys: vec![],
       channels: vec![],
       mention_all: true,
     };
-  }
-  let mut keys = Vec::new();
-  let mut channels = Vec::new();
-  if lower.contains("@muse") {
-    channels.push("muse".to_string());
-  }
-  for m in eligible {
-    let needle = format!("@{}", m.alias.to_lowercase());
-    if !m.alias.trim().is_empty() && lower.contains(&needle) && !keys.contains(&m.key) {
-      keys.push(m.key.clone());
-    }
   }
   ParsedMentions {
     keys,
@@ -567,13 +650,72 @@ fn clean_report_line(raw: &str) -> String {
   s.replace("**", "").trim().to_string()
 }
 
-fn extract_url(text: &str) -> Option<String> {
-  let start = text.find("http://").or_else(|| text.find("https://"))?;
-  let rest = &text[start..];
-  let end = rest
-    .find(|c: char| c.is_whitespace() || c == ')' || c == '>' || c == ']')
-    .unwrap_or(rest.len());
-  Some(rest[..end].trim_end_matches(['.', ',', ';']).to_string())
+fn extract_drive_url(text: &str) -> Option<String> {
+  // Hanya URL drive.google.com/docs.google.com yang sah sebagai LINK;
+  // teks non-URL atau URL situs lain dianggap tanpa link.
+  for token in text.split_whitespace() {
+    let token = token.trim_start_matches(['(', '<', '[', '"', '\'']);
+    let lower = token.to_lowercase();
+    let is_drive = [
+      "https://drive.google.com/",
+      "http://drive.google.com/",
+      "https://docs.google.com/",
+      "http://docs.google.com/",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix));
+    if !is_drive {
+      continue;
+    }
+    let end = token
+      .find(|c: char| c == ')' || c == '>' || c == ']')
+      .unwrap_or(token.len());
+    return Some(token[..end].trim_end_matches(['.', ',', ';']).to_string());
+  }
+  None
+}
+
+fn classify_production_status(val: &str) -> Option<String> {
+  let v = val.to_lowercase();
+  let has = |phrases: &[&str]| phrases.iter().any(|p| v.contains(p));
+  // Negasi dan "perlu cek" WAJIB dicek sebelum kata selesai/done:
+  // "belum selesai", "tidak berhasil", "incomplete", "undone" dan
+  // "not done" semuanya mengandung kata selesai/done/complete tetapi
+  // artinya justru belum selesai. Cermin classifyStatus di production.ts.
+  if has(&["perlu cek", "needs check", "needs_check", "needs-check", "tidak jelas", "ragu"]) {
+    return Some("needs_check".into());
+  }
+  if has(&[
+    "belum selesai",
+    "belum tuntas",
+    "belum berhasil",
+    "belum done",
+    "belum complete",
+    "tidak selesai",
+    "tidak tuntas",
+    "not done",
+    "not complete",
+    "not completed",
+    "not finished",
+    "incomplete",
+    "undone",
+    "unfinished",
+  ]) {
+    return Some("continue".into());
+  }
+  if has(&["tidak berhasil", "unsuccessful", "gagal", "failed", "failure", "error"]) {
+    return Some("failed".into());
+  }
+  let done_word = v
+    .split(|c: char| !c.is_alphanumeric())
+    .any(|w| w == "done");
+  if done_word || has(&["selesai", "tuntas", "complete", "completed", "berhasil", "finished"]) {
+    return Some("done".into());
+  }
+  if has(&["lanjut", "continue", "belum", "proses", "in progress", "ongoing"]) {
+    return Some("continue".into());
+  }
+  None
 }
 
 pub fn parse_production_report(text: &str) -> ProductionReport {
@@ -583,54 +725,53 @@ pub fn parse_production_report(text: &str) -> ProductionReport {
     let upper = line.to_uppercase();
     let mut matched = false;
     for key in ["PROGRES", "PROGRESS", "STATUS", "ITEM", "LINK", "BERIKUTNYA", "NEXT"] {
-      if let Some(rest) = upper.strip_prefix(key) {
-        let rest = rest.trim_start();
-        if let Some(val) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')).or_else(|| rest.strip_prefix('-')) {
-          // nilai asli (bukan uppercase): ambil dari line sesudah pemisah pertama
-          let orig_val = line
-            .splitn(2, [':', '：'])
-            .nth(1)
-            .map(|v| v.trim().to_string())
-            .unwrap_or_else(|| val.trim().to_string());
-          match key {
-            "PROGRES" | "PROGRESS" => out.progress = orig_val,
-            "ITEM" => {
-              if !orig_val.is_empty() {
-                out.items.push(orig_val);
-              }
-            }
-            "LINK" => {
-              out.link = extract_url(&orig_val).or_else(|| {
-                if orig_val.is_empty() { out.link.clone() } else { Some(orig_val) }
-              });
-            }
-            "BERIKUTNYA" | "NEXT" => out.next = orig_val,
-            "STATUS" => {
-              let v = orig_val.to_lowercase();
-              out.status = if v.contains("selesai") || v.contains("done") || v.contains("complete") || v.contains("berhasil") {
-                Some("done".into())
-              } else if v.contains("perlu cek") || v.contains("needs") || v.contains("tidak jelas") || v.contains("ragu") {
-                Some("needs_check".into())
-              } else if v.contains("gagal") || v.contains("failed") || v.contains("error") {
-                Some("failed".into())
-              } else if v.contains("lanjut") || v.contains("continue") || v.contains("belum") || v.contains("proses") {
-                Some("continue".into())
-              } else {
-                None
-              };
-            }
-            _ => {}
-          }
-          matched = true;
-          break;
-        }
+      if upper.strip_prefix(key).is_none()
+        || !line.chars().take(key.len()).all(|c| c.is_ascii_alphabetic())
+      {
+        continue;
       }
+      // Nilai diambil dari string asli sesudah pemisah pertama (termasuk
+      // pemisah " - "), jadi label tidak terpotong di ":" berikutnya dan
+      // URL tidak berubah jadi huruf besar.
+      let rest = line[key.len()..].trim_start();
+      let Some(val) = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))
+        .or_else(|| rest.strip_prefix('-'))
+      else {
+        continue;
+      };
+      let orig_val = val.trim().to_string();
+      match key {
+        "PROGRES" | "PROGRESS" => out.progress = orig_val,
+        "ITEM" => {
+          if !orig_val.is_empty() {
+            out.items.push(orig_val);
+          }
+        }
+        "LINK" => {
+          if let Some(url) = extract_drive_url(&orig_val) {
+            out.link = Some(url);
+          }
+        }
+        "BERIKUTNYA" | "NEXT" => out.next = orig_val,
+        "STATUS" => {
+          // STATUS tak dikenal tidak menimpa status valid sebelumnya.
+          if let Some(classified) = classify_production_status(&orig_val) {
+            out.status = Some(classified);
+          }
+        }
+        _ => {}
+      }
+      matched = true;
+      break;
     }
     if matched {
+      // Baris baku (termasuk PROGRES) tidak pernah dipanen URL-nya.
       continue;
     }
-    if out.link.is_none() && (line.contains("drive.google.com") || line.contains("docs.google.com")) {
-      out.link = extract_url(&line);
+    if out.link.is_none() {
+      out.link = extract_drive_url(&line);
     }
   }
   out
