@@ -191,6 +191,137 @@ pub struct GroupChatRecord {
   pub max_relay_hops: i32,
   #[serde(default, deserialize_with = "deserialize_thread_bindings")]
   pub thread_bindings: HashMap<String, String>,
+  #[serde(default)]
+  pub production_config: GroupProductionConfig,
+  #[serde(default)]
+  pub production_state: GroupProductionState,
+}
+
+
+// ---- Mode Produksi Otomatis (mandor antrean per grup) ----
+// Konfigurasi + state persisten di dalam GroupChatRecord supaya selamat
+// dari restart aplikasi. Default mati: tidak jalan tanpa diaktifkan user.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupProductionConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub schedule_enabled: bool,
+  #[serde(default = "default_prod_start_time")]
+  pub start_time: String,
+  #[serde(default = "default_prod_target")]
+  pub daily_target: i32,
+  #[serde(default)]
+  pub storyboard_member: Option<MemberKey>,
+  #[serde(default)]
+  pub worker_members: Vec<MemberKey>,
+  #[serde(default = "default_prod_quota_threshold")]
+  pub quota_threshold_percent: i32,
+  #[serde(default = "default_prod_turn_timeout")]
+  pub turn_timeout_mins: i32,
+  #[serde(default = "default_prod_max_attempts")]
+  pub max_attempts_per_item: i32,
+  #[serde(default)]
+  pub drive_folder: String,
+  #[serde(default)]
+  pub storyboard_task: String,
+  #[serde(default)]
+  pub video_task: String,
+}
+
+fn default_prod_start_time() -> String { "07:00".to_string() }
+fn default_prod_target() -> i32 { 5 }
+fn default_prod_quota_threshold() -> i32 { 92 }
+fn default_prod_turn_timeout() -> i32 { 30 }
+fn default_prod_max_attempts() -> i32 { 3 }
+
+impl Default for GroupProductionConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      schedule_enabled: false,
+      start_time: default_prod_start_time(),
+      daily_target: default_prod_target(),
+      storyboard_member: None,
+      worker_members: vec![],
+      quota_threshold_percent: default_prod_quota_threshold(),
+      turn_timeout_mins: default_prod_turn_timeout(),
+      max_attempts_per_item: default_prod_max_attempts(),
+      drive_folder: String::new(),
+      storyboard_task: String::new(),
+      video_task: String::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupProductionItem {
+  pub id: String,
+  #[serde(default)]
+  pub label: String,
+  /// pending | working | done | needs_check
+  #[serde(default = "default_prod_item_pending")]
+  pub status: String,
+  #[serde(default)]
+  pub worker: Option<MemberKey>,
+  #[serde(default)]
+  pub link: String,
+  #[serde(default)]
+  pub attempts: i32,
+  #[serde(default)]
+  pub note: String,
+}
+
+fn default_prod_item_pending() -> String { "pending".to_string() }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupProductionState {
+  /// idle | running | paused | stopped | done | needs_check
+  #[serde(default = "default_prod_idle")]
+  pub status: String,
+  /// storyboard | production | done
+  #[serde(default = "default_prod_phase")]
+  pub phase: String,
+  #[serde(default)]
+  pub run_date: String,
+  #[serde(default)]
+  pub last_scheduled_date: String,
+  #[serde(default)]
+  pub items: Vec<GroupProductionItem>,
+  #[serde(default)]
+  pub current_item_id: Option<String>,
+  #[serde(default)]
+  pub current_worker: Option<MemberKey>,
+  #[serde(default)]
+  pub last_progress: String,
+  #[serde(default)]
+  pub summary: String,
+  #[serde(default)]
+  pub updated_at_ms: i64,
+}
+
+fn default_prod_idle() -> String { "idle".to_string() }
+fn default_prod_phase() -> String { "storyboard".to_string() }
+
+impl Default for GroupProductionState {
+  fn default() -> Self {
+    Self {
+      status: default_prod_idle(),
+      phase: default_prod_phase(),
+      run_date: String::new(),
+      last_scheduled_date: String::new(),
+      items: vec![],
+      current_item_id: None,
+      current_worker: None,
+      last_progress: String::new(),
+      summary: String::new(),
+      updated_at_ms: 0,
+    }
+  }
 }
 
 fn default_parallel() -> String {

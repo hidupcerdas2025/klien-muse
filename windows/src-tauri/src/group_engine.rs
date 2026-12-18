@@ -535,3 +535,134 @@ pub fn validate_custom_plugin_manifest(raw: &str) -> Result<PluginRecord, String
   }
   Ok(pl)
 }
+
+// ---- Mode Produksi Otomatis: parsing laporan baku ----
+// Cermin persis parseProductionReport di src/shared/production.ts
+// (diuji di Node). Jaga keduanya tetap sinkron.
+
+#[derive(Debug, Clone, Default)]
+pub struct ProductionReport {
+  pub progress: String,
+  /// done | continue | failed | needs_check
+  pub status: Option<String>,
+  pub items: Vec<String>,
+  pub link: Option<String>,
+  pub next: String,
+}
+
+fn clean_report_line(raw: &str) -> String {
+  let mut s = raw.trim().to_string();
+  loop {
+    let t = s.trim_start_matches(['-', '*', '>', '#', ' ']).to_string();
+    if t == s { break; }
+    s = t;
+  }
+  // buang penomoran "1. " / "2) "
+  let bytes = s.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+  if i > 0 && i + 1 < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' ' {
+    s = s[i + 2..].trim_start().to_string();
+  }
+  s.replace("**", "").trim().to_string()
+}
+
+fn extract_url(text: &str) -> Option<String> {
+  let start = text.find("http://").or_else(|| text.find("https://"))?;
+  let rest = &text[start..];
+  let end = rest
+    .find(|c: char| c.is_whitespace() || c == ')' || c == '>' || c == ']')
+    .unwrap_or(rest.len());
+  Some(rest[..end].trim_end_matches(['.', ',', ';']).to_string())
+}
+
+pub fn parse_production_report(text: &str) -> ProductionReport {
+  let mut out = ProductionReport::default();
+  for raw_line in text.lines() {
+    let line = clean_report_line(raw_line);
+    let upper = line.to_uppercase();
+    let mut matched = false;
+    for key in ["PROGRES", "PROGRESS", "STATUS", "ITEM", "LINK", "BERIKUTNYA", "NEXT"] {
+      if let Some(rest) = upper.strip_prefix(key) {
+        let rest = rest.trim_start();
+        if let Some(val) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')).or_else(|| rest.strip_prefix('-')) {
+          // nilai asli (bukan uppercase): ambil dari line sesudah pemisah pertama
+          let orig_val = line
+            .splitn(2, [':', '：'])
+            .nth(1)
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| val.trim().to_string());
+          match key {
+            "PROGRES" | "PROGRESS" => out.progress = orig_val,
+            "ITEM" => {
+              if !orig_val.is_empty() {
+                out.items.push(orig_val);
+              }
+            }
+            "LINK" => {
+              out.link = extract_url(&orig_val).or_else(|| {
+                if orig_val.is_empty() { out.link.clone() } else { Some(orig_val) }
+              });
+            }
+            "BERIKUTNYA" | "NEXT" => out.next = orig_val,
+            "STATUS" => {
+              let v = orig_val.to_lowercase();
+              out.status = if v.contains("selesai") || v.contains("done") || v.contains("complete") || v.contains("berhasil") {
+                Some("done".into())
+              } else if v.contains("perlu cek") || v.contains("needs") || v.contains("tidak jelas") || v.contains("ragu") {
+                Some("needs_check".into())
+              } else if v.contains("gagal") || v.contains("failed") || v.contains("error") {
+                Some("failed".into())
+              } else if v.contains("lanjut") || v.contains("continue") || v.contains("belum") || v.contains("proses") {
+                Some("continue".into())
+              } else {
+                None
+              };
+            }
+            _ => {}
+          }
+          matched = true;
+          break;
+        }
+      }
+    }
+    if matched {
+      continue;
+    }
+    if out.link.is_none() && (line.contains("drive.google.com") || line.contains("docs.google.com")) {
+      out.link = extract_url(&line);
+    }
+  }
+  out
+}
+
+pub fn fill_production_template(
+  template: &str,
+  item: &str,
+  nomor: i32,
+  target: i32,
+  folder: &str,
+  progres: &str,
+) -> String {
+  template
+    .replace("{item}", item)
+    .replace("{nomor}", &nomor.to_string())
+    .replace("{target}", &target.to_string())
+    .replace("{folder}", folder)
+    .replace("{progres}", progres)
+}
+
+/// Indeks pekerja berikutnya dalam rotasi, melewati yang dikecualikan.
+/// -1 bila tidak ada. Cermin nextWorkerIndex di production.ts.
+pub fn next_worker_index(total: usize, after_index: i32, excluded: &[usize]) -> i32 {
+  if total == 0 {
+    return -1;
+  }
+  for step in 1..=total as i32 {
+    let idx = ((after_index + step) % total as i32 + total as i32) % total as i32;
+    if !excluded.contains(&(idx as usize)) {
+      return idx;
+    }
+  }
+  -1
+}
