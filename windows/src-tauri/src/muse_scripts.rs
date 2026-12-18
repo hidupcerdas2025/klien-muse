@@ -104,16 +104,27 @@ pub const NET_HOOK_INIT_JS: &str = r####"  (() => {
     } catch (_) {}
   })();"####;
 
-pub const RUNTIME_INIT_JS: &str = r####"  (() => {
+/// Shim Save/unduhan chat, dipasang di webview akun DAN popup, dan
+/// berjalan di semua frame yang aman: frame atas muse.ai, iframe
+/// muse.ai, serta iframe about:srcdoc/blob/data turunan muse.ai
+/// (penampil video/menu Save bisa berjalan di iframe seperti itu;
+/// RUNTIME_INIT_JS berhenti di frame bukan-atas sehingga shim di sana
+/// tidak pernah terpasang). Iframe https pihak ketiga tidak disentuh.
+pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
     try {
-      if (location.protocol !== 'https:') return;
-      if (window !== window.top) return;
-      if (window.__museRuntimeInstalled) return;
-      window.__museRuntimeInstalled = true;
-
-      const initHost = (location.hostname || '').toLowerCase();
-      const isMuseHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
-
+      const host = (location.hostname || '').toLowerCase();
+      const isMuseHost = host === 'muse.ai' || host.endsWith('.muse.ai');
+      let ancestorIsMuse = false;
+      try {
+        const origins = location.ancestorOrigins;
+        for (let i = 0; origins && i < origins.length; i++) {
+          const h = new URL(origins[i]).hostname.toLowerCase();
+          if (h === 'muse.ai' || h.endsWith('.muse.ai')) ancestorIsMuse = true;
+        }
+      } catch (_) {}
+      const derivedFrame = ['about:', 'blob:', 'data:'].includes(location.protocol);
+      const saveShimAllowed = isMuseHost || (derivedFrame && ancestorIsMuse);
+      if (!saveShimAllowed) return;
       // Save dari menu video/file chat: situs memakai File System Access
       // (showSaveFilePicker) atau tautan unduhan blob target=_blank.
       // Di WebView2 picker itu bisa ditolak diam-diam (izin
@@ -123,13 +134,14 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
       // Shim ini mengarahkan keduanya ke unduhan biasa di frame akun
       // yang sama: handler on_download aplikasi yang menyimpan ke folder
       // tujuan pilihan user, lengkap dengan pill dan notice.
-      if (isMuseHost && !window.__museSaveShimInstalled) {
+      if (saveShimAllowed && !window.__museSaveShimInstalled) {
         window.__museSaveShimInstalled = true;
         const triggerDownload = (href, name) => {
           const a = document.createElement('a');
           a.href = href;
           if (name) a.download = name;
           a.rel = 'noopener';
+          a.dataset.museSaveShim = '1';
           a.style.display = 'none';
           document.documentElement.appendChild(a);
           a.click();
@@ -212,13 +224,58 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
           try {
             const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
             if (!a) return;
+            // Anchor buatan shim sendiri jangan ditangkap lagi: tanpa tanda
+            // ini triggerDownload memanggil dirinya berulang (klik sintetis
+            // tertangkap listener capture yang sama) dan unduhan tidak
+            // pernah benar-benar dimulai.
+            if (a.dataset && a.dataset.museSaveShim === '1') return;
             const href = a.href || '';
             const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
-            if (!isBlobData) return;
-            if (a.hasAttribute('download') || a.target === '_blank') {
+            if (isBlobData) {
+              if (a.hasAttribute('download') || a.target === '_blank') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                triggerDownload(href, a.getAttribute('download') || '');
+              }
+              return;
+            }
+            // Tautan https cross-origin ber-atribut download: browser
+            // mengabaikan atribut download untuk cross-origin, jadi klik
+            // hanya menavigasi/pratinjau dan tidak mengunduh. Ambil berkasnya
+            // (tetap lewat proxy akun ini) lalu unduh sebagai blob; bila
+            // fetch ditolak CORS, jatuhkan ke perilaku bawaan jendela baru
+            // supaya server ber-Content-Disposition tetap mengunduh dan
+            // kegagalan tidak diam-diam.
+            if (a.hasAttribute('download') && /^https?:\/\//i.test(href)) {
+              let sameOrigin = false;
+              try { sameOrigin = new URL(href).origin === location.origin; } catch (_) {}
+              if (sameOrigin) return;
               ev.preventDefault();
               ev.stopPropagation();
-              triggerDownload(href, a.getAttribute('download') || '');
+              const name = a.getAttribute('download') || '';
+              (async () => {
+                try {
+                  const resp = await fetch(href, { credentials: 'include' });
+                  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                  const blob = await resp.blob();
+                  let fileName = name;
+                  if (!fileName) {
+                    try { fileName = decodeURIComponent(new URL(href).pathname.split('/').pop() || ''); } catch (_) {}
+                  }
+                  saveBlob(blob, fileName || 'muse-file');
+                } catch (err) {
+                  saveNotice('Save gagal diambil langsung, membuka tautan aslinya: ' + String(err && err.message || err));
+                  const b = document.createElement('a');
+                  b.href = href;
+                  b.target = '_blank';
+                  b.rel = 'noopener';
+                  b.dataset.museSaveShim = '1';
+                  b.style.display = 'none';
+                  document.documentElement.appendChild(b);
+                  b.click();
+                  setTimeout(() => { try { b.remove(); } catch (_) {} }, 4000);
+                }
+              })();
             }
           } catch (_) {}
         }, true);
@@ -237,7 +294,42 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             return origOpen(url, target, features);
           };
         } catch (_) {}
+        // Sebagian menu Save/Share situs memakai Web Share; WebView2 tidak
+        // menyediakan navigator.share sehingga panggilan gagal diam-diam
+        // dan tombol bisa dinonaktifkan situs. Beri jalur simpan berkas ke
+        // folder tujuan; share teks/tautan disalin ke clipboard.
+        try {
+          if (typeof navigator.share !== 'function') {
+            navigator.canShare = (data) => Boolean(data && (data.files || data.url || data.text));
+            navigator.share = async (data) => {
+              const d = data || {};
+              if (d.files && d.files.length) {
+                for (const f of d.files) saveBlob(f, f.name || 'muse-file');
+                return;
+              }
+              const text = [d.title, d.text, d.url].filter(Boolean).join('\n');
+              if (text && navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                saveNotice('Tautan disalin ke clipboard.');
+                return;
+              }
+              throw new Error('share tidak tersedia');
+            };
+          }
+        } catch (_) {}
       }
+    } catch (_) {}
+  })();"####;
+
+pub const RUNTIME_INIT_JS: &str = r####"  (() => {
+    try {
+      if (location.protocol !== 'https:') return;
+      if (window !== window.top) return;
+      if (window.__museRuntimeInstalled) return;
+      window.__museRuntimeInstalled = true;
+
+      const initHost = (location.hostname || '').toLowerCase();
+      const isMuseHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
 
       const origFetch = window.fetch;
       const authCheck = window.__museAuthCheck || { status: 'unknown', reason: '', checkedAt: 0, inflight: false };

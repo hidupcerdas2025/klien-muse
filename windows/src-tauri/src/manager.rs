@@ -485,6 +485,11 @@ fn open_account_popup(
   // Argumen sama persis dengan webview akun (autoplay + proxy) agar
   // environment WebView2 popup konsisten dengan opener-nya.
   .additional_browser_args(&browser_args)
+  // Shim Save yang sama dengan webview akun: popup penampil/unduhan
+  // sebelumnya tidak punya skrip injeksi apa pun, jadi Save di popup
+  // tidak pernah sampai handler unduhan. Shim hanya aktif di host
+  // muse.ai / frame turunan muse.ai, halaman OAuth tidak disentuh.
+  .initialization_script(muse_scripts::SAVE_SHIM_INIT_JS)
   .on_permission_request(|_wv, kind| media_permission_response(kind))
   .on_navigation({
     let mgr_nav = Arc::clone(&mgr);
@@ -1278,6 +1283,7 @@ impl AppManager {
     .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
     .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
     .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
+    .initialization_script(muse_scripts::SAVE_SHIM_INIT_JS)
     .initialization_script(muse_scripts::RUNTIME_INIT_JS);
 
     if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
