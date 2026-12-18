@@ -619,6 +619,14 @@ function makeQrSvg(text: string): string {
 
 let modal: ModalState = null;
 let modalNeedsAnim = false;
+// Paksa render berikutnya benar-benar mengganti DOM + bindEvents, walau
+// HTML shell kebetulan identik dengan render sebelumnya (mis. form edit
+// akun yang sama dibuka lagi). Tanpa ini early-return di render() bisa
+// meninggalkan DOM modal lama yang event-nya sudah tidak segar.
+let forceNextRender = false;
+// Referensi modal yang terakhir benar-benar dirender; draf form hanya
+// disalin dari DOM bila modalnya masih objek yang sama.
+let lastRenderedModalRef: ModalState = null;
 const DISMISSED_UPDATE_KEY = "muse_dismissed_update_ver_v1";
 let autoPromptedUpdateVer: string | null = null;
 
@@ -791,6 +799,7 @@ function applyTheme(): void {
 async function openModal(next: ModalState): Promise<void> {
   modalNeedsAnim = Boolean(next) && (!modal || modal.kind !== next?.kind);
   modal = next;
+  forceNextRender = true;
   await syncModalOpen();
   render();
 }
@@ -2744,12 +2753,12 @@ function renderModal(): string {
               ${modal.timezoneMsg ? `<div class="hint-text">${esc(modal.timezoneMsg)}</div>` : ""}
             </div>
             <div class="field">
-              <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer">
+              <label class="diag-check" for="m-acc-diag-bare">
                 <input id="m-acc-diag-bare" type="checkbox" ${modal.diagnosticBareWebview ? "checked" : ""} style="margin-top:2px" />
                 <span>${tri("诊断模式：关闭非必要注入（测试视频播放/保存）", "Diagnostic: disable non-essential injections (test video play/save)", "Diagnostik: matikan injeksi non-esensial (tes play/save video)")}</span>
               </label>
               <div class="hint-text">${tri("仅此账号；额度/身份自动更新暂停。", "This account only; quota/identity auto-refresh pauses.", "Hanya akun ini; pembaruan kuota/identitas otomatis berhenti sementara.")}</div>
-              <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-top:8px">
+              <label class="diag-check" for="m-acc-diag-mobile" style="margin-top:8px">
                 <input id="m-acc-diag-mobile" type="checkbox" ${modal.diagnosticMobileIdentity ? "checked" : ""} style="margin-top:2px" />
                 <span>${tri("诊断模式：移动端身份（测试视频播放/保存）", "Diagnostic: mobile identity (test video play/save)", "Diagnostik: identitas mobile (tes play/save video)")}</span>
               </label>
@@ -3492,6 +3501,29 @@ function render(): void {
     return;
   }
 
+  // Salin draf form akun dari DOM ke state modal sebelum render apa pun
+  // mengganti DOM. State ceklis diagnostik sebelumnya hanya dibaca saat
+  // Simpan/Tes Proxy, jadi render ulang mengembalikannya ke nilai lama
+  // dan ceklis terasa tidak bisa diklik/diutak-atik.
+  if (modal?.kind === "account" && modal === lastRenderedModalRef) {
+    const m = modal;
+    const val = (id: string) =>
+      (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | null)?.value;
+    const chk = (id: string) =>
+      (document.getElementById(id) as HTMLInputElement | null)?.checked;
+    if (val("m-acc-alias") !== undefined) m.alias = val("m-acc-alias") || "";
+    if (val("m-acc-email") !== undefined) m.email = val("m-acc-email") || "";
+    if (val("m-acc-note") !== undefined) m.note = val("m-acc-note") || "";
+    if (val("m-acc-tags") !== undefined) m.tags = val("m-acc-tags") || "";
+    if (val("m-acc-proxy") !== undefined) m.proxyUrl = val("m-acc-proxy") || "";
+    if (val("m-acc-tz") !== undefined) m.timezone = val("m-acc-tz") || "";
+    if (chk("m-acc-diag-bare") !== undefined)
+      m.diagnosticBareWebview = Boolean(chk("m-acc-diag-bare"));
+    if (chk("m-acc-diag-mobile") !== undefined)
+      m.diagnosticMobileIdentity = Boolean(chk("m-acc-diag-mobile"));
+    if (val("m-acc-cookie") !== undefined) m.cookieText = val("m-acc-cookie") || "";
+  }
+
   const prevSidebarScroll = document.querySelector(".sidebar-body")?.scrollTop ?? 0;
   const prevStageScroll = document.querySelector(".stage-body")?.scrollTop ?? 0;
   const prevModalScroll = document.querySelector(".modal-body")?.scrollTop ?? 0;
@@ -3516,13 +3548,19 @@ function render(): void {
   `;
   const resolvedLang = resolveLang(languagePref);
   document.documentElement.lang = resolvedLang;
-  if (nextHtml === lastRenderedShellHtml && resolvedLang === lastRenderedShellLang) {
+  if (
+    !forceNextRender &&
+    nextHtml === lastRenderedShellHtml &&
+    resolvedLang === lastRenderedShellLang
+  ) {
     return;
   }
+  forceNextRender = false;
   lastRenderedShellHtml = nextHtml;
   lastRenderedShellLang = resolvedLang;
   root.innerHTML = nextHtml;
   modalNeedsAnim = false;
+  lastRenderedModalRef = modal;
   if (resolvedLang === "en-US") {
     applyEnglishDomPass(root);
   } else if (resolvedLang === "id-ID") {
@@ -5038,6 +5076,14 @@ function bindEvents(): void {
 
   if (modal?.kind === "account") {
     const m = modal;
+    // Sinkronkan ceklis diagnostik ke state modal begitu diklik, supaya
+    // render ulang berikutnya tidak mengembalikannya ke nilai lama.
+    document.getElementById("m-acc-diag-bare")?.addEventListener("change", (e) => {
+      m.diagnosticBareWebview = Boolean((e.target as HTMLInputElement).checked);
+    });
+    document.getElementById("m-acc-diag-mobile")?.addEventListener("change", (e) => {
+      m.diagnosticMobileIdentity = Boolean((e.target as HTMLInputElement).checked);
+    });
     document.getElementById("btn-test-proxy")?.addEventListener("click", () => {
       const proxy = (document.getElementById("m-acc-proxy") as HTMLInputElement)?.value || "";
       m.alias = (document.getElementById("m-acc-alias") as HTMLInputElement)?.value || "";
