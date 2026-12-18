@@ -201,6 +201,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       let candidateMediaKind = '';
       let candidateMediaAt = 0;
       let candidateUncertain = false;
+      let candidateExpectVideo = false;
       let candidateBlob = null;
       let candidateBlobAt = 0;
       let saveInflight = 0;
@@ -223,6 +224,24 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           if (/\.[a-z0-9]{2,5}$/i.test(base)) return base;
         } catch (_) {}
         return fallbackName || 'muse-video.mp4';
+      };
+      // Nama/ekstensi mengikuti tipe ASLI hasil fetch, bukan tebakan
+      // kandidat: poster .jpg yang ternyata video/mp4 harus tersimpan
+      // sebagai .mp4, dan sebaliknya.
+      const extForType = (ct) => {
+        const t = String(ct || '').toLowerCase().split(';')[0].trim();
+        const map = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov',
+          'video/x-m4v': 'm4v', 'video/mpeg': 'mpg', 'image/jpeg': 'jpg',
+          'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+          'image/avif': 'avif', 'application/pdf': 'pdf' };
+        return map[t] || '';
+      };
+      const nameForType = (name, ct, fallbackName) => {
+        const ext = extForType(ct);
+        let base = String(name || fallbackName || 'muse-file');
+        if (!ext) return base;
+        base = base.replace(/\.[a-z0-9]{2,5}$/i, '');
+        return base + '.' + ext;
       };
       const triggerDownload = (href, name) => {
         // Atribut download SELALU dipasang: tanpa itu klik anchor blob
@@ -282,6 +301,23 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       // konteks DOM-nya; avatar/profil dikecualikan; bila tidak yakin,
       // watchdog TIDAK mengunduh apa pun (gagal bersuara + log),
       // daripada menyimpan berkas yang salah ke folder tujuan.
+      // Sumber video dari elemen <video>: currentSrc/src, anak
+      // <source>, dan atribut data-* yang dipakai pemutar malas muat.
+      const videoSourcesOf = (v) => {
+        const out = [];
+        const push = (u) => { if (u && !out.includes(u)) out.push(u); };
+        push(v.currentSrc); push(v.src);
+        ['src', 'data-src', 'data-video-src', 'data-video-url', 'data-url']
+          .forEach((a) => push(v.getAttribute && v.getAttribute(a)));
+        if (v.querySelectorAll) {
+          v.querySelectorAll('source').forEach((so) => {
+            push(so.src); push(so.getAttribute('src'));
+            push(so.getAttribute('data-src'));
+          });
+        }
+        return out.filter(Boolean);
+      };
+      const looksLikeVideoUrl = (u) => /\.(mp4|webm|mov|m4v|mpg|mpeg)(\?|#|$)/i.test(String(u || ''));
       const pickCandidateMedia = (clickEl, ev, label) => {
         const px = ev && typeof ev.clientX === 'number' ? ev.clientX : -1;
         const py = ev && typeof ev.clientY === 'number' ? ev.clientY : -1;
@@ -292,6 +328,42 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         const ancestors = [];
         let node = clickEl;
         for (let i = 0; node && i < 10; i++) { ancestors.push(node); node = node.parentElement; }
+        // Konteks video: wadah pesan yang sama memuat <video> (walau
+        // sumbernya belum dimuat), tombol play, atau tautan berkas
+        // video. Bila konteksnya video, gambar poster/thumbnail TIDAK
+        // boleh menang atas sumber video aslinya.
+        const contextAncestors = ancestors.slice(0, 7)
+          .filter((a) => a && a.tagName !== 'BODY' && a.tagName !== 'HTML');
+        let contextVideo = false;
+        const relatedVideoSrcs = [];
+        contextAncestors.forEach((anc) => {
+          if (!anc.querySelectorAll) return;
+          // Wadah sebesar daftar chat bukan konteks pesan ini; lewati
+          // agar video pesan lain tidak membuat konteks video palsu.
+          try {
+            const ar = anc.getBoundingClientRect();
+            if (vh > 0 && ar.height > vh * 1.2) return;
+          } catch (_) {}
+          anc.querySelectorAll('video').forEach((v) => {
+            contextVideo = true;
+            videoSourcesOf(v).forEach((u) => {
+              if (!relatedVideoSrcs.includes(u)) relatedVideoSrcs.push(u);
+            });
+          });
+          anc.querySelectorAll('a[href], [data-video-src], [data-video-url]').forEach((a) => {
+            const u = a.getAttribute('href') || a.getAttribute('data-video-src')
+              || a.getAttribute('data-video-url') || '';
+            if (looksLikeVideoUrl(u)) {
+              contextVideo = true;
+              if (!relatedVideoSrcs.includes(u)) relatedVideoSrcs.push(u);
+            }
+          });
+          anc.querySelectorAll('button, [role="button"]').forEach((b) => {
+            const bl = String(b.getAttribute('aria-label') || b.textContent || '');
+            if (/\b(play|putar)\b/i.test(bl)) contextVideo = true;
+          });
+        });
+        const allVideos = Array.from(document.querySelectorAll('video'));
         const srcCount = {};
         const els = Array.from(document.querySelectorAll('video, img'));
         els.forEach((m) => {
@@ -331,13 +403,42 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (ancestors[i].contains && ancestors[i].contains(m)) { ancestorDepth = i; break; }
           }
           const coversViewport = vw > 0 && vh > 0 && visArea > vw * vh * 0.45;
+          // Gambar poster/thumbnail: src-nya sama dengan poster
+          // <video>, bertumpuk dengan <video>, atau berada di wadah
+          // pesan yang sama dengan sumber video terkait klik.
+          let isPoster = false;
+          if (kind === 'img') {
+            isPoster = allVideos.some((v) => {
+              if (v.poster && src && v.poster === src) return true;
+              const vr = v.getBoundingClientRect();
+              const ox = Math.max(0, Math.min(r.right, vr.right) - Math.max(r.left, vr.left));
+              const oy = Math.max(0, Math.min(r.bottom, vr.bottom) - Math.max(r.top, vr.top));
+              return ox * oy > (w * h) * 0.5;
+            }) || (contextVideo && ancestorDepth >= 0 && ancestorDepth <= 6
+              && relatedVideoSrcs.length > 0);
+          }
           let score = Math.log10(Math.max(visArea, 1)) * 10;
-          if (kind === 'video') score += 6;
+          // Video asli harus mengalahkan poster di wadah yang sama:
+          // bonus video besar, poster dihukum berat bila ada sumber
+          // video terkait. Gambar hanya menang bila memang tidak ada
+          // video terkait klik More/Save ini.
+          if (kind === 'video') score += contextVideo ? 70 : 25;
+          if (isPoster) score -= relatedVideoSrcs.length ? 90 : 45;
           if (coversViewport) score += 40;
           if (ancestorDepth >= 0) score += Math.max(0, 30 - ancestorDepth * 4);
           score -= Math.min(dist, 1200) / 12;
           scored.push({ kind, src, w, h, x: Math.round(r.left), y: Math.round(r.top),
-            dist, ancestorDepth, coversViewport, exclude, score: Math.round(score * 10) / 10 });
+            dist, ancestorDepth, coversViewport, exclude, isPoster,
+            score: Math.round(score * 10) / 10 });
+        });
+        // Sumber video terkait yang elemennya tersembunyi/kecil/belum
+        // tampil (pemutar malas muat) tetap kandidat video sah dan
+        // harus mengalahkan poster-nya.
+        relatedVideoSrcs.forEach((u) => {
+          if (scored.some((c) => c.kind === 'video' && c.src === u)) return;
+          scored.push({ kind: 'video', src: u, w: 0, h: 0, x: Math.round(px), y: Math.round(py),
+            dist: 0, ancestorDepth: 0, coversViewport: false, exclude: '',
+            isPoster: false, score: 120 });
         });
         scored.sort((a, b) => (b.score - a.score));
         const usable = scored.filter((c) => !c.exclude);
@@ -345,13 +446,21 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         // Yakin hanya bila kandidat terkait klik: di dalam wadah yang
         // sama, menutupi viewport (penampil layar penuh), atau dekat
         // dengan titik klik. Selain itu jangan menebak.
-        const confident = Boolean(top && (top.coversViewport
+        // Konteks video tetapi yang terpilih gambar (poster) dan
+        // sumber video tidak ditemukan: JANGAN simpan gambar diam-
+        // diam. Gagal bersuara + log, bukan berkas salah jenis.
+        const wrongKind = Boolean(contextVideo && top && top.kind === 'img');
+        const confident = Boolean(top && !wrongKind && (top.coversViewport
           || top.ancestorDepth >= 0 || top.dist <= 320));
+        candidateExpectVideo = contextVideo;
         const desc = scored.slice(0, 5).map((c) => c.kind + ' ' + c.w + 'x' + c.h
           + '@' + c.x + ',' + c.y + ' dist=' + c.dist + ' anc=' + c.ancestorDepth
-          + ' skor=' + c.score + (c.exclude ? ' kecualikan=' + c.exclude : '')
+          + ' skor=' + c.score + (c.isPoster ? ' poster' : '')
+          + (c.exclude ? ' kecualikan=' + c.exclude : '')
           + ' ' + schemeHost(c.src)).join(' | ');
-        slog('kandidat media (' + label + ') yakin=' + confident + ': ' + (desc || 'tidak ada'));
+        slog('kandidat media (' + label + ') yakin=' + confident
+          + ' konteksVideo=' + contextVideo + ' sumberVideoTerkait=' + relatedVideoSrcs.length
+          + ': ' + (desc || 'tidak ada'));
         if (confident) {
           candidateMediaUrl = top.src;
           candidateMediaKind = top.kind;
@@ -414,14 +523,19 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                     if (candidateBlob && candidateBlobAt >= clickedAt
                       && (!candidateBlob.type || /video|octet-stream/i.test(candidateBlob.type))
                       && candidateBlob.size > 20000) {
-                      saveBlob(candidateBlob, 'muse-video.mp4');
+                      saveBlob(candidateBlob,
+                        nameForType('muse-video', candidateBlob.type, 'muse-video.mp4'));
                       return;
                     }
                     if (!candidateMediaUrl) {
-                      throw new Error(candidateUncertain
-                        ? 'media yang mau disimpan tidak yakin (kandidat tercatat di log), '
-                          + 'unduhan dibatalkan agar tidak menyimpan berkas yang salah'
-                        : 'media tidak ditemukan di halaman');
+                      throw new Error(candidateExpectVideo
+                        ? 'konteksnya video tetapi sumber video tidak ditemukan '
+                          + '(kandidat tercatat di log), unduhan dibatalkan agar '
+                          + 'tidak menyimpan gambar poster/thumbnail'
+                        : candidateUncertain
+                          ? 'media yang mau disimpan tidak yakin (kandidat tercatat di log), '
+                            + 'unduhan dibatalkan agar tidak menyimpan berkas yang salah'
+                          : 'media tidak ditemukan di halaman');
                     }
                     const fallbackName = candidateMediaKind === 'img'
                       ? 'muse-image.jpg' : 'muse-video.mp4';
@@ -439,8 +553,13 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                       + ' status=' + resp.status + ' tipe=' + ct
                       + ' disposition=' + Boolean(cd));
                     if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    if (candidateExpectVideo && /^image\//i.test(ct)) {
+                      throw new Error('hasil unduhan ternyata gambar (' + ct
+                        + '), bukan video; dibatalkan agar tidak menyimpan poster');
+                    }
                     const blob = await resp.blob();
-                    saveBlob(blob, fileNameFrom(candidateMediaUrl, cd, fallbackName));
+                    saveBlob(blob, nameForType(
+                      fileNameFrom(candidateMediaUrl, cd, fallbackName), ct, fallbackName));
                   } catch (err) {
                     saveNotice('Save gagal: ' + String(err && err.message || err)
                       + '. Unduhan dihentikan, tidak dialihkan ke koneksi langsung.');
