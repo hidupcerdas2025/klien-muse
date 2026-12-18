@@ -63,3 +63,51 @@ test("worker rotation skips excluded, wraps, anti-double", () => {
   assert.equal(nextWorkerIndex(2, 0, [0, 1]), -1);
   assert.equal(nextWorkerIndex(0, -1, []), -1);
 });
+
+test("negasi status bukan done", () => {
+  assert.equal(parseProductionReport("STATUS: belum selesai").status, "continue");
+  assert.equal(parseProductionReport("STATUS: tidak selesai").status, "continue");
+  assert.equal(parseProductionReport("STATUS: tidak berhasil").status, "failed");
+  assert.equal(parseProductionReport("STATUS: belum berhasil").status, "continue");
+  assert.equal(parseProductionReport("STATUS: incomplete").status, "continue");
+  assert.equal(parseProductionReport("STATUS: not done").status, "continue");
+  assert.equal(parseProductionReport("STATUS: undone").status, "continue");
+  assert.equal(parseProductionReport("STATUS: selesai tapi perlu cek").status, "needs_check");
+  assert.equal(parseProductionReport("STATUS: perlu cek, katanya selesai").status, "needs_check");
+});
+
+test("status tak dikenal tidak menimpa status valid sebelumnya", () => {
+  const r = parseProductionReport("STATUS: selesai\nSTATUS: entahlah");
+  assert.equal(r.status, "done");
+  assert.equal(parseProductionReport("STATUS: entahlah").status, null);
+});
+
+test("pemisah strip mengambil nilai asli utuh", () => {
+  const r = parseProductionReport(
+    [
+      "ITEM - 01-pembuka: Hook Pagi Hari",
+      "LINK - https://drive.google.com/file/d/AbC123/view?usp=sharing",
+      "STATUS - selesai",
+    ].join("\n")
+  );
+  assert.deepEqual(r.items, ["01-pembuka: Hook Pagi Hari"]);
+  assert.equal(r.link, "https://drive.google.com/file/d/AbC123/view?usp=sharing");
+  assert.equal(r.status, "done");
+});
+
+test("link wajib URL Drive/Docs, teks lain tanpa link", () => {
+  assert.equal(parseProductionReport("LINK: belum ada").link, null);
+  assert.equal(parseProductionReport("LINK: https://example.com/file/abc").link, null);
+  assert.equal(
+    parseProductionReport("LINK: lihat https://docs.google.com/document/d/xyz/edit ya").link,
+    "https://docs.google.com/document/d/xyz/edit"
+  );
+});
+
+test("URL di baris PROGRES tidak dipanen jadi link", () => {
+  const r = parseProductionReport(
+    "PROGRES: mengunggah ke https://drive.google.com/file/d/abc/view\nSTATUS: lanjut"
+  );
+  assert.equal(r.link, null);
+  assert.equal(r.status, "continue");
+});
