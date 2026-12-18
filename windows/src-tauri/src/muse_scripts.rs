@@ -110,6 +110,16 @@ pub const NET_HOOK_INIT_JS: &str = r####"  (() => {
 /// (penampil video/menu Save bisa berjalan di iframe seperti itu;
 /// RUNTIME_INIT_JS berhenti di frame bukan-atas sehingga shim di sana
 /// tidak pernah terpasang). Iframe https pihak ketiga tidak disentuh.
+///
+/// Diagnosis putaran ketiga: Save tetap diam dan More options tetap
+/// dinonaktifkan situs di akun berproxy, tanpa notice sama sekali.
+/// Shim kini mencatat tiap tahap ke window.__museSaveLog (frame turunan
+/// meneruskan barisnya ke frame atas via postMessage); backend
+/// menyedotnya tiap probe 5 detik ke %TEMP%\muse-switcher-download.log
+/// dan baris berawalan NOTICE: diteruskan jadi notice aplikasi yang
+/// terlihat user walau penampil layar penuh menutupi halaman. Log
+/// hanya memuat skema+host, jalur, ukuran, dan hasil — tanpa URL penuh
+/// bertoken, tanpa kredensial, tanpa isi berkas.
 pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
     try {
       const host = (location.hostname || '').toLowerCase();
@@ -124,199 +134,347 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       } catch (_) {}
       const derivedFrame = ['about:', 'blob:', 'data:'].includes(location.protocol);
       const saveShimAllowed = isMuseHost || (derivedFrame && ancestorIsMuse);
-      if (!saveShimAllowed) return;
-      // Save dari menu video/file chat: situs memakai File System Access
-      // (showSaveFilePicker) atau tautan unduhan blob target=_blank.
-      // Di WebView2 picker itu bisa ditolak diam-diam (izin
-      // FileSystemAccess bawaan tidak ada UI-nya), dan blob yang dibuka
-      // sebagai jendela baru tidak selalu ter-resolve di popup terpisah,
-      // jadi Save tidak pernah sampai ke handler unduhan aplikasi.
-      // Shim ini mengarahkan keduanya ke unduhan biasa di frame akun
-      // yang sama: handler on_download aplikasi yang menyimpan ke folder
-      // tujuan pilihan user, lengkap dengan pill dan notice.
-      if (saveShimAllowed && !window.__museSaveShimInstalled) {
-        window.__museSaveShimInstalled = true;
-        const triggerDownload = (href, name) => {
-          const a = document.createElement('a');
-          a.href = href;
-          if (name) a.download = name;
-          a.rel = 'noopener';
-          a.dataset.museSaveShim = '1';
-          a.style.display = 'none';
-          document.documentElement.appendChild(a);
-          a.click();
-          setTimeout(() => { try { a.remove(); } catch (_) {} }, 4000);
+      // Penampung log diagnosis. Frame turunan meneruskan barisnya ke
+      // frame atas; backend hanya bisa eval di frame atas webview/popup.
+      const slog = (msg) => {
+        try {
+          const line = new Date().toISOString()
+            + ' [' + (window === window.top ? 'top' : 'frame') + ' '
+            + location.protocol + '//' + (location.hostname || '') + '] ' + msg;
+          const buf = window.__museSaveLog = window.__museSaveLog || [];
+          buf.push(line);
+          if (buf.length > 300) buf.splice(0, buf.length - 300);
+          if (window !== window.top) {
+            try { window.top.postMessage({ __museSaveLogLine: line }, '*'); } catch (_) {}
+          }
+        } catch (_) {}
+      };
+      if (window === window.top && !window.__museSaveLogListener) {
+        window.__museSaveLogListener = true;
+        window.addEventListener('message', (ev) => {
+          try {
+            if (ev.data && typeof ev.data.__museSaveLogLine === 'string') {
+              const buf = window.__museSaveLog = window.__museSaveLog || [];
+              buf.push(ev.data.__museSaveLogLine);
+              if (buf.length > 300) buf.splice(0, buf.length - 300);
+            }
+          } catch (_) {}
+        });
+        window.__museSaveLogDrain = () => {
+          const buf = window.__museSaveLog || [];
+          window.__museSaveLog = [];
+          return JSON.stringify(buf);
         };
-        const saveBlob = (blob, name) => {
+      }
+      if (!saveShimAllowed) {
+        // Hanya frame turunan muse.ai yang ditolak yang dicatat; iframe
+        // pihak ketiga biasa tidak perlu memenuhi log.
+        if (derivedFrame || ancestorIsMuse) {
+          slog('shim TIDAK dipasang: protocol=' + location.protocol
+            + ' host=' + host + ' ancestorMuse=' + ancestorIsMuse);
+        }
+        return;
+      }
+      if (window.__museSaveShimInstalled) return;
+      window.__museSaveShimInstalled = true;
+      slog('shim dipasang: pickerNative=' + (typeof window.showSaveFilePicker === 'function')
+        + ' shareNative=' + (typeof navigator.share === 'function')
+        + ' canShareNative=' + (typeof navigator.canShare === 'function')
+        + ' fullscreenEnabled=' + Boolean(document.fullscreenEnabled));
+      const triggerDownload = (href, name) => {
+        // Atribut download SELALU dipasang: tanpa itu klik anchor blob
+        // hanya menavigasi frame ke blob (pratinjau), bukan mengunduh,
+        // dan handler on_download aplikasi tidak pernah terpicu.
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = name || 'muse-file';
+        a.rel = 'noopener';
+        a.dataset.museSaveShim = '1';
+        a.style.display = 'none';
+        (document.body || document.documentElement).appendChild(a);
+        slog('triggerDownload skema=' + String(href).split(':')[0]
+          + ' nama=' + a.download);
+        a.click();
+        setTimeout(() => { try { a.remove(); } catch (_) {} }, 4000);
+      };
+      const saveBlob = (blob, name) => {
+        try {
+          slog('saveBlob nama=' + (name || 'muse-file')
+            + ' tipe=' + (blob && blob.type || '')
+            + ' ukuran=' + (blob && blob.size));
           const url = URL.createObjectURL(blob);
           triggerDownload(url, name || 'muse-file');
           setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 60000);
-        };
-        const saveNotice = (msg) => {
-          try {
-            const el = document.createElement('div');
-            el.textContent = msg;
-            Object.assign(el.style, {
-              position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
-              zIndex: '2147483647', pointerEvents: 'none', maxWidth: '80vw',
-              background: 'rgba(18,22,34,0.95)', color: '#f3f4f6', borderRadius: '10px',
-              padding: '10px 14px', fontSize: '13px',
-              fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
-              boxShadow: '0 10px 30px rgba(0,0,0,0.4)'
-            });
-            document.documentElement.appendChild(el);
-            setTimeout(() => { try { el.remove(); } catch (_) {} }, 6000);
-          } catch (_) {}
-        };
-        window.__museSaveBlob = saveBlob;
-        // showSaveFilePicker -> handle palsu yang menampung tulisan lalu
-        // mengunduhnya lewat handler aplikasi saat close(). Nama dan
-        // tipe dari options situs dipertahankan.
+        } catch (err) {
+          slog('NOTICE: Save gagal: ' + String(err && err.message || err));
+          throw err;
+        }
+      };
+      const saveNotice = (msg) => {
+        // Notice di halaman bisa tertutup penampil layar penuh; baris
+        // NOTICE: di log diteruskan backend jadi notice aplikasi.
+        slog('NOTICE: ' + msg);
         try {
-          const nativePicker = typeof window.showSaveFilePicker === 'function'
-            ? window.showSaveFilePicker.bind(window) : null;
-          window.__museNativeSavePicker = nativePicker;
-          window.showSaveFilePicker = async (options) => {
-            const opts = options || {};
-            const name = String(opts.suggestedName || 'muse-file');
-            let mime = '';
-            try {
-              const accept = opts.types && opts.types[0] && opts.types[0].accept;
-              if (accept) mime = Object.keys(accept)[0] || '';
-            } catch (_) {}
-            const parts = [];
-            let closed = false;
-            const writable = {
-              write: async (chunk) => {
-                if (closed) throw new Error('writable closed');
-                const data = chunk && typeof chunk === 'object' && 'type' in chunk && chunk.type === 'write'
-                  ? chunk.data : chunk;
-                if (data !== undefined && data !== null) parts.push(data);
-              },
-              seek: async () => {},
-              truncate: async () => { parts.length = 0; },
-              abort: async () => { closed = true; parts.length = 0; },
-              close: async () => {
-                if (closed) return;
-                closed = true;
-                try {
-                  saveBlob(new Blob(parts, mime ? { type: mime } : undefined), name);
-                } catch (err) {
-                  saveNotice('Save gagal: ' + String(err && err.message || err));
-                  throw err;
-                }
-              }
-            };
-            return {
-              kind: 'file',
-              name,
-              createWritable: async () => writable,
-              getFile: async () => new File(parts, name, mime ? { type: mime } : undefined),
-              queryPermission: async () => 'granted',
-              requestPermission: async () => 'granted',
-              isSameEntry: async () => false
-            };
-          };
+          const el = document.createElement('div');
+          el.textContent = msg;
+          Object.assign(el.style, {
+            position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
+            zIndex: '2147483647', pointerEvents: 'none', maxWidth: '80vw',
+            background: 'rgba(18,22,34,0.95)', color: '#f3f4f6', borderRadius: '10px',
+            padding: '10px 14px', fontSize: '13px',
+            fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+            boxShadow: '0 10px 30px rgba(0,0,0,0.4)'
+          });
+          (document.body || document.documentElement).appendChild(el);
+          setTimeout(() => { try { el.remove(); } catch (_) {} }, 6000);
         } catch (_) {}
-        // Tautan unduhan blob/data yang membuka jendela baru: unduh di
-        // frame ini saja, blob-nya hanya valid di origin/frame pembuat.
-        document.addEventListener('click', (ev) => {
-          try {
-            const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-            if (!a) return;
-            // Anchor buatan shim sendiri jangan ditangkap lagi: tanpa tanda
-            // ini triggerDownload memanggil dirinya berulang (klik sintetis
-            // tertangkap listener capture yang sama) dan unduhan tidak
-            // pernah benar-benar dimulai.
-            if (a.dataset && a.dataset.museSaveShim === '1') return;
-            const href = a.href || '';
-            const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
-            if (isBlobData) {
-              if (a.hasAttribute('download') || a.target === '_blank') {
-                ev.preventDefault();
-                ev.stopPropagation();
-                triggerDownload(href, a.getAttribute('download') || '');
-              }
-              return;
-            }
-            // Tautan https cross-origin ber-atribut download: browser
-            // mengabaikan atribut download untuk cross-origin, jadi klik
-            // hanya menavigasi/pratinjau dan tidak mengunduh. Ambil berkasnya
-            // (tetap lewat proxy akun ini) lalu unduh sebagai blob; bila
-            // fetch ditolak CORS, jatuhkan ke perilaku bawaan jendela baru
-            // supaya server ber-Content-Disposition tetap mengunduh dan
-            // kegagalan tidak diam-diam.
-            if (a.hasAttribute('download') && /^https?:\/\//i.test(href)) {
-              let sameOrigin = false;
-              try { sameOrigin = new URL(href).origin === location.origin; } catch (_) {}
-              if (sameOrigin) return;
-              ev.preventDefault();
-              ev.stopPropagation();
-              const name = a.getAttribute('download') || '';
-              (async () => {
-                try {
-                  const resp = await fetch(href, { credentials: 'include' });
-                  if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                  const blob = await resp.blob();
-                  let fileName = name;
-                  if (!fileName) {
-                    try { fileName = decodeURIComponent(new URL(href).pathname.split('/').pop() || ''); } catch (_) {}
-                  }
-                  saveBlob(blob, fileName || 'muse-file');
-                } catch (err) {
-                  saveNotice('Save gagal diambil langsung, membuka tautan aslinya: ' + String(err && err.message || err));
-                  const b = document.createElement('a');
-                  b.href = href;
-                  b.target = '_blank';
-                  b.rel = 'noopener';
-                  b.dataset.museSaveShim = '1';
-                  b.style.display = 'none';
-                  document.documentElement.appendChild(b);
-                  b.click();
-                  setTimeout(() => { try { b.remove(); } catch (_) {} }, 4000);
-                }
-              })();
-            }
-          } catch (_) {}
-        }, true);
-        // window.open(blob:/data:) dari menu Save diperlakukan sama;
-        // URL https (connect/OAuth) tidak disentuh.
+      };
+      window.__museSaveBlob = saveBlob;
+      // Catat klik Save/Download/More options apa adanya (tanpa
+      // mencegahnya) supaya log membuktikan apakah klik user sampai
+      // ke halaman dan apakah tombolnya dinonaktifkan situs.
+      document.addEventListener('click', (ev) => {
         try {
-          const origOpen = window.open.bind(window);
-          window.open = function (url, target, features) {
-            try {
-              const u = String(url || '');
-              if (u.startsWith('blob:') || u.startsWith('data:')) {
-                triggerDownload(u, '');
-                return null;
-              }
-            } catch (_) {}
-            return origOpen(url, target, features);
-          };
-        } catch (_) {}
-        // Sebagian menu Save/Share situs memakai Web Share; WebView2 tidak
-        // menyediakan navigator.share sehingga panggilan gagal diam-diam
-        // dan tombol bisa dinonaktifkan situs. Beri jalur simpan berkas ke
-        // folder tujuan; share teks/tautan disalin ke clipboard.
-        try {
-          if (typeof navigator.share !== 'function') {
-            navigator.canShare = (data) => Boolean(data && (data.files || data.url || data.text));
-            navigator.share = async (data) => {
-              const d = data || {};
-              if (d.files && d.files.length) {
-                for (const f of d.files) saveBlob(f, f.name || 'muse-file');
-                return;
-              }
-              const text = [d.title, d.text, d.url].filter(Boolean).join('\n');
-              if (text && navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(text);
-                saveNotice('Tautan disalin ke clipboard.');
-                return;
-              }
-              throw new Error('share tidak tersedia');
-            };
+          const el = ev.target && ev.target.closest
+            ? ev.target.closest('button, a, [role="menuitem"], [role="button"]') : null;
+          if (!el) return;
+          const label = String(el.getAttribute('aria-label') || el.textContent || '')
+            .replace(/\s+/g, ' ').trim().slice(0, 40);
+          if (/save|download|more options|simpan|unduh/i.test(label)) {
+            slog('klik terdeteksi label="' + label + '" disabled='
+              + Boolean(el.disabled) + ' ariaDisabled='
+              + String(el.getAttribute('aria-disabled')));
           }
         } catch (_) {}
+      }, true);
+      // showSaveFilePicker -> handle palsu yang menampung tulisan lalu
+      // mengunduhnya lewat handler aplikasi saat close(). Nama dan
+      // tipe dari options situs dipertahankan. Permukaan API dibuat
+      // lengkap (getWriter, seek/truncate, query/requestPermission):
+      // situs yang memakai writable.getWriter() sebelumnya kena
+      // TypeError yang ditelan diam-diam sehingga Save tidak jalan.
+      try {
+        const nativePicker = typeof window.showSaveFilePicker === 'function'
+          ? window.showSaveFilePicker.bind(window) : null;
+        window.__museNativeSavePicker = nativePicker;
+        window.showSaveFilePicker = async (options) => {
+          const opts = options || {};
+          const name = String(opts.suggestedName || 'muse-file');
+          let mime = '';
+          try {
+            const accept = opts.types && opts.types[0] && opts.types[0].accept;
+            if (accept) mime = Object.keys(accept)[0] || '';
+          } catch (_) {}
+          slog('showSaveFilePicker dipanggil nama=' + name + ' mime=' + mime);
+          const parts = [];
+          let closed = false;
+          let written = 0;
+          const writeChunk = async (chunk) => {
+            if (closed) throw new Error('writable closed');
+            const data = chunk && typeof chunk === 'object' && 'type' in chunk && chunk.type === 'write'
+              ? chunk.data : chunk;
+            if (data !== undefined && data !== null) {
+              parts.push(data);
+              try {
+                written += typeof data === 'string' ? data.length
+                  : (data.size || data.byteLength || 0);
+              } catch (_) {}
+            }
+          };
+          const closeWritable = async () => {
+            if (closed) return;
+            closed = true;
+            slog('picker close: bagian=' + parts.length + ' byte=' + written);
+            saveBlob(new Blob(parts, mime ? { type: mime } : undefined), name);
+          };
+          const writable = {
+            write: writeChunk,
+            seek: async () => {},
+            truncate: async () => { parts.length = 0; written = 0; },
+            abort: async () => {
+              closed = true; parts.length = 0;
+              slog('picker abort');
+            },
+            close: closeWritable,
+            getWriter: () => ({
+              write: writeChunk,
+              close: closeWritable,
+              abort: async () => { closed = true; parts.length = 0; },
+              releaseLock: () => {},
+              ready: Promise.resolve(),
+              desiredSize: 1
+            })
+          };
+          return {
+            kind: 'file',
+            name,
+            createWritable: async () => writable,
+            getFile: async () => new File(parts, name, mime ? { type: mime } : undefined),
+            queryPermission: async () => 'granted',
+            requestPermission: async () => 'granted',
+            isSameEntry: async () => false,
+            remove: async () => { slog('picker handle.remove dipanggil (diabaikan)'); },
+            move: async () => { slog('picker handle.move dipanggil (diabaikan)'); }
+          };
+        };
+      } catch (err) {
+        slog('pasang shim picker gagal: ' + String(err && err.message || err));
+      }
+      // Anchor blob/data yang diklik programatik tanpa ditempel ke DOM
+      // tidak pernah mencapai listener document (event-nya tidak
+      // merambat ke document), dan klik anchor lepas seperti itu tidak
+      // selalu memulai unduhan di WebView2. Tangkap di prototipenya.
+      try {
+        const origAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          try {
+            if (!(this.dataset && this.dataset.museSaveShim === '1')) {
+              const href = this.href || '';
+              const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
+              if (isBlobData && (this.hasAttribute('download')
+                || this.target === '_blank' || !this.isConnected)) {
+                slog('anchor.click blob/data download="'
+                  + (this.getAttribute('download') || '')
+                  + '" connected=' + this.isConnected);
+                triggerDownload(href, this.getAttribute('download') || '');
+                return;
+              }
+            }
+          } catch (err) {
+            slog('anchor.click patch error: ' + String(err && err.message || err));
+          }
+          return origAnchorClick.call(this);
+        };
+      } catch (err) {
+        slog('pasang patch anchor.click gagal: ' + String(err && err.message || err));
+      }
+      // Tautan unduhan blob/data yang membuka jendela baru: unduh di
+      // frame ini saja, blob-nya hanya valid di origin/frame pembuat.
+      document.addEventListener('click', (ev) => {
+        try {
+          const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+          if (!a) return;
+          if (a.dataset && a.dataset.museSaveShim === '1') return;
+          const href = a.href || '';
+          const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
+          if (isBlobData) {
+            if (a.hasAttribute('download') || a.target === '_blank') {
+              slog('klik tautan blob/data download="'
+                + (a.getAttribute('download') || '') + '"');
+              ev.preventDefault();
+              ev.stopPropagation();
+              triggerDownload(href, a.getAttribute('download') || '');
+            }
+            return;
+          }
+          // Tautan https cross-origin ber-atribut download: browser
+          // mengabaikan atribut download untuk cross-origin, jadi klik
+          // hanya menavigasi/pratinjau dan tidak mengunduh. Ambil
+          // berkasnya (tetap lewat proxy akun ini) lalu unduh sebagai
+          // blob; bila fetch ditolak CORS, jatuhkan ke perilaku bawaan
+          // jendela baru supaya server ber-Content-Disposition tetap
+          // mengunduh dan kegagalan tidak diam-diam.
+          if (a.hasAttribute('download') && /^https?:\/\//i.test(href)) {
+            let sameOrigin = false;
+            let targetHost = '';
+            try {
+              const u = new URL(href);
+              sameOrigin = u.origin === location.origin;
+              targetHost = u.hostname;
+            } catch (_) {}
+            if (sameOrigin) {
+              slog('klik tautan unduhan same-origin host=' + targetHost
+                + ' (dibiarkan bawaan)');
+              return;
+            }
+            slog('klik tautan unduhan cross-origin host=' + targetHost
+              + ', mengambil via fetch');
+            ev.preventDefault();
+            ev.stopPropagation();
+            const name = a.getAttribute('download') || '';
+            (async () => {
+              try {
+                const resp = await fetch(href, { credentials: 'include' });
+                slog('fetch unduhan host=' + targetHost + ' status=' + resp.status);
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                const blob = await resp.blob();
+                let fileName = name;
+                if (!fileName) {
+                  try { fileName = decodeURIComponent(new URL(href).pathname.split('/').pop() || ''); } catch (_) {}
+                }
+                saveBlob(blob, fileName || 'muse-file');
+              } catch (err) {
+                saveNotice('Save gagal diambil langsung, membuka tautan aslinya: '
+                  + String(err && err.message || err));
+                const b = document.createElement('a');
+                b.href = href;
+                b.target = '_blank';
+                b.rel = 'noopener';
+                b.dataset.museSaveShim = '1';
+                b.style.display = 'none';
+                (document.body || document.documentElement).appendChild(b);
+                b.click();
+                setTimeout(() => { try { b.remove(); } catch (_) {} }, 4000);
+              }
+            })();
+          }
+        } catch (err) {
+          slog('listener klik shim error: ' + String(err && err.message || err));
+        }
+      }, true);
+      // window.open(blob:/data:) dari menu Save diperlakukan sama;
+      // URL https (connect/OAuth) tidak disentuh.
+      try {
+        const origOpen = window.open.bind(window);
+        window.open = function (url, target, features) {
+          try {
+            const u = String(url || '');
+            if (u.startsWith('blob:') || u.startsWith('data:')) {
+              slog('window.open ' + u.split(':')[0] + ': -> unduh di frame ini');
+              triggerDownload(u, '');
+              return null;
+            }
+          } catch (_) {}
+          return origOpen(url, target, features);
+        };
+      } catch (_) {}
+      // Web Share: WebView2/Edge di Windows bisa saja menyediakan
+      // navigator.share tetapi canShare({files}) menolak berkas,
+      // sehingga situs menonaktifkan menu More/Save. Bungkus selalu:
+      // canShare menjawab true untuk berkas/tautan/teks, share berkas
+      // disimpan ke folder tujuan, share teks/tautan dicoba native
+      // dulu lalu jatuh ke clipboard. Kegagalan tidak diam-diam.
+      try {
+        const nativeShare = typeof navigator.share === 'function'
+          ? navigator.share.bind(navigator) : null;
+        navigator.canShare = (data) => Boolean(data
+          && ((data.files && data.files.length) || data.url || data.text || data.title));
+        navigator.share = async (data) => {
+          const d = data || {};
+          slog('navigator.share dipanggil berkas='
+            + (d.files ? d.files.length : 0)
+            + ' url=' + Boolean(d.url) + ' teks=' + Boolean(d.text));
+          if (d.files && d.files.length) {
+            for (const f of d.files) saveBlob(f, f.name || 'muse-file');
+            return;
+          }
+          if (nativeShare) {
+            try { await nativeShare(d); return; } catch (err) {
+              if (err && err.name === 'AbortError') throw err;
+              slog('share native gagal: ' + String(err && err.message || err));
+            }
+          }
+          const text = [d.title, d.text, d.url].filter(Boolean).join('\n');
+          if (text && navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            saveNotice('Tautan disalin ke clipboard.');
+            return;
+          }
+          saveNotice('Save/Share tidak tersedia di jendela ini.');
+          throw new Error('share tidak tersedia');
+        };
+      } catch (err) {
+        slog('pasang shim share gagal: ' + String(err && err.message || err));
       }
     } catch (_) {}
   })();"####;
