@@ -94,10 +94,73 @@ static POPUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// (alur OAuth sering membuka about:blank dulu lalu mengarahkannya).
 /// Skema lain (file:, javascript:, data:, aplikasi eksternal) ditolak.
 fn popup_url_allowed(url: &Url) -> bool {
-  // blob: diizinkan agar tautan unduhan video/file di chat yang dibuka
-  // sebagai jendela baru tetap bisa diunduh lewat handler download popup
+  // blob: diizinkan agar tautan unduhan/pratinjau video/file di chat yang
+  // dibuka sebagai jendela baru tetap bisa diputar/diunduh di popup
   // (blob terikat origin akun yang sama, popup memakai profil yang sama).
-  url.scheme() == "https" || url.scheme() == "blob" || url.as_str() == "about:blank"
+  if url.scheme() == "https" || url.scheme() == "blob" || url.as_str() == "about:blank" {
+    return true;
+  }
+  // data: hanya untuk media/dokumen pratinjau (video/audio/gambar/PDF),
+  // bukan data:text/html yang bisa jadi halaman phishing di popup akun.
+  if url.scheme() == "data" {
+    let mime = url.path().split([';', ',']).next().unwrap_or("").to_ascii_lowercase();
+    return mime.starts_with("video/")
+      || mime.starts_with("audio/")
+      || mime.starts_with("image/")
+      || mime == "application/pdf";
+  }
+  false
+}
+
+/// Argumen browser WebView2 untuk webview akun dan popup-nya.
+///
+/// `--autoplay-policy=no-user-gesture-required`: pratinjau video di chat
+/// biasanya memanggil play() sesudah fetch URL/blob selesai, yaitu di luar
+/// jendela user-gesture klik thumbnail, sehingga kebijakan autoplay bawaan
+/// WebView2 (profil segar tanpa media-engagement) menolaknya dan video
+/// tidak pernah jalan. Argumen ini mengizinkannya seperti browser biasa
+/// yang sudah mengenal situsnya.
+///
+/// PENTING: menyetel additional_browser_args MENGGANTIKAN argumen bawaan
+/// wry, bukan menambah. Jadi argumen bawaan wry
+/// (--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection) dan
+/// --proxy-server dari proxy_url harus ditulis ulang di sini, kalau tidak
+/// akun berproxy diam-diam keluar lewat IP rumah.
+fn account_browser_args(proxy_url: Option<&Url>) -> String {
+  let mut args = String::from(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+     --autoplay-policy=no-user-gesture-required",
+  );
+  if let Some(px) = proxy_url {
+    if let Some(host) = px.host_str() {
+      let port = px.port_or_known_default().unwrap_or(80);
+      // Host IPv6 perlu kurung siku di bentuk authority.
+      let host_part = if host.contains(':') {
+        format!("[{host}]")
+      } else {
+        host.to_string()
+      };
+      args.push_str(&format!(" --proxy-server={}://{}:{}", px.scheme(), host_part, port));
+    }
+  }
+  args
+}
+
+/// Izin media yang selalu diizinkan di webview akun/popup: autoplay
+/// (pratinjau video/audio chat), akses sistem kunci media (DRM/EME bila
+/// pemutar memintanya), dan unduhan otomatis beruntun (unduh file chat).
+/// Izin lain (kamera, mikrofon, lokasi, dll.) tetap perilaku bawaan
+/// WebView2 yang meminta persetujuan user.
+fn media_permission_response(
+  kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+  use tauri::webview::{PermissionKind, PermissionResponse};
+  match kind {
+    PermissionKind::Autoplay
+    | PermissionKind::MediaKeySystemAccess
+    | PermissionKind::AutomaticDownloads => PermissionResponse::Allow,
+    _ => PermissionResponse::Default,
+  }
 }
 
 /// Buka permintaan new-window dari webview akun sebagai jendela popup Tauri
@@ -136,6 +199,10 @@ fn open_account_popup(
   // popup wajib memakai environment yang sama dengan webview akun agar
   // sesi/cookie dan proxy-nya sama persis.
   .window_features(features)
+  // Argumen sama persis dengan webview akun (autoplay + proxy) agar
+  // environment WebView2 popup konsisten dengan opener-nya.
+  .additional_browser_args(account_browser_args(proxy_url.as_ref()))
+  .on_permission_request(|_wv, kind| media_permission_response(kind))
   .on_navigation(|u| popup_url_allowed(u))
   .on_document_title_changed(|window, title| {
     if !title.trim().is_empty() {
@@ -785,6 +852,13 @@ impl AppManager {
         builder = builder.proxy_url(local_px);
       }
     }
+
+    // Argumen browser: izinkan autoplay pratinjau video chat, dengan
+    // argumen bawaan wry + --proxy-server ditulis ulang (lihat
+    // account_browser_args) supaya proxy/jembatan tidak hilang.
+    builder = builder
+      .additional_browser_args(account_browser_args(effective_proxy.as_ref()))
+      .on_permission_request(|_wv, kind| media_permission_response(kind));
 
     // Tautan connect konektor/OAuth dan target=_blank lain dari halaman
     // akun dibuka sebagai popup bersesi akun yang sama (lihat
