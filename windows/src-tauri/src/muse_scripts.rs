@@ -1,5 +1,66 @@
 use crate::models::SiteAdapterConfig;
 
+/// Identitas browser desktop biasa untuk webview akun + popup.
+/// Log kemampuan 2026-12-18 membuktikan webview memperkenalkan diri
+/// sebagai Microsoft Edge WebView2 (UA berakhiran Edg/159 dan brands
+/// memuat "Microsoft Edge WebView2"), sedangkan di browser HP user
+/// video chat bisa diputar+diunduh dan di webview ini situs tidak
+/// membuat pemutar, More/Share penampil disabled, Save tidak meminta
+/// URL. UA jaringan disetel di builder Rust (user_agent, tanpa Edg);
+/// skrip ini menyelaraskan permukaan JS yang dibaca situs sebelum
+/// skrip situs jalan: navigator.userAgentData brands/mobile/platform
+/// dan getHighEntropyValues, tanpa penanda WebView2. Versi mayor
+/// mengikuti Chromium WebView2 terpasang saat log diambil (159);
+/// naikkan bersama UA di manager.rs bila WebView2 user naik mayor.
+/// Header Sec-CH-UA jaringan tetap urusan Chromium dan tidak diubah
+/// skrip ini. Bahasa tidak disentuh.
+pub const IDENTITY_INIT_JS: &str = r####"  (() => {
+    try {
+      if (window.__museIdentityInstalled) return;
+      window.__museIdentityInstalled = true;
+      const brands = [
+        { brand: 'Chromium', version: '159' },
+        { brand: 'Google Chrome', version: '159' },
+        { brand: 'Not/A)Brand', version: '8' }
+      ];
+      const fullVersionList = brands.map((b) => ({
+        brand: b.brand,
+        version: b.brand === 'Not/A)Brand' ? '8.0.0.0' : '159.0.0.0'
+      }));
+      const uaData = {
+        brands,
+        mobile: false,
+        platform: 'Windows',
+        getHighEntropyValues: (hints) => Promise.resolve({
+          architecture: 'x86',
+          bitness: '64',
+          brands,
+          fullVersionList,
+          mobile: false,
+          model: '',
+          platform: 'Windows',
+          platformVersion: '10.0.0',
+          uaFullVersion: '159.0.0.0',
+          wow64: false
+        }),
+        toJSON: () => ({ brands, mobile: false, platform: 'Windows' })
+      };
+      try {
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {
+          configurable: true,
+          enumerable: true,
+          get: () => uaData
+        });
+      } catch (_) {
+        try {
+          Object.defineProperty(navigator, 'userAgentData', {
+            configurable: true, enumerable: true, value: uaData
+          });
+        } catch (_) {}
+      }
+    } catch (_) {}
+  })();"####;
+
 pub const BACKGROUND_RAF_INIT_JS: &str = r####"  (() => {
     try {
       if (window.__museRafInstalled) return;
@@ -3309,6 +3370,28 @@ pub fn timezone_override_js(tz: &str) -> String {
           PatchedDTF.supportedValuesOf = OrigDTF.supportedValuesOf;
         }
         Intl.DateTimeFormat = PatchedDTF;
+        // Date#getTimezoneOffset harus ikut timezone akun, bukan
+        // timezone sistem PC: situs yang membaca offset (bukan Intl)
+        // sebelumnya melihat Asia/Jakarta walau akun disetel
+        // Asia/Tokyo. Offset dihitung dari Intl asli per tanggal
+        // supaya DST zona tujuan tetap benar.
+        const offsetFmt = new OrigDTF('en-US', {
+          timeZone: tz, hourCycle: 'h23',
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        const tzOffsetMinutes = (date) => {
+          const parts = {};
+          for (const part of offsetFmt.formatToParts(date)) {
+            if (part.type !== 'literal') parts[part.type] = Number(part.value);
+          }
+          const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day,
+            parts.hour % 24, parts.minute, parts.second);
+          return Math.round((asUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+        };
+        Date.prototype.getTimezoneOffset = function() {
+          try { return -tzOffsetMinutes(this); } catch (_) { return 0; }
+        };
       } catch (_) {}
     })();"####.replace("__TZ__", &tz_json)
 }
