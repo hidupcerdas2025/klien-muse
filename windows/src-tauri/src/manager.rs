@@ -94,7 +94,10 @@ static POPUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// (alur OAuth sering membuka about:blank dulu lalu mengarahkannya).
 /// Skema lain (file:, javascript:, data:, aplikasi eksternal) ditolak.
 fn popup_url_allowed(url: &Url) -> bool {
-  url.scheme() == "https" || url.as_str() == "about:blank"
+  // blob: diizinkan agar tautan unduhan video/file di chat yang dibuka
+  // sebagai jendela baru tetap bisa diunduh lewat handler download popup
+  // (blob terikat origin akun yang sama, popup memakai profil yang sama).
+  url.scheme() == "https" || url.scheme() == "blob" || url.as_str() == "about:blank"
 }
 
 /// Buka permintaan new-window dari webview akun sebagai jendela popup Tauri
@@ -107,6 +110,7 @@ fn popup_url_allowed(url: &Url) -> bool {
 /// HTTPS/about:blank. window.close() dari halaman connect menutup popup
 /// ini dan mengembalikan fokus ke webview akun seperti di browser biasa.
 fn open_account_popup(
+  mgr: Arc<AppManager>,
   app: &AppHandle,
   url: Url,
   features: tauri::webview::NewWindowFeatures,
@@ -144,6 +148,17 @@ fn open_account_popup(
   if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
     builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
   }
+  // Unduhan dari popup (mis. tautan video/file chat yang membuka jendela
+  // baru) memakai handler yang sama dengan webview akun: simpan ke folder
+  // unduhan pilihan user dan tampil di daftar unduhan aplikasi. Tanpa ini
+  // unduhan di popup gagal diam-diam karena tidak ada UI simpan WebView2.
+  // Popup tetap keluar lewat proxy/jembatan akun yang sama (proxy_url di
+  // atas), jadi unduhan tidak jatuh ke IP rumah.
+  let mgr_dl = Arc::clone(&mgr);
+  let app_dl = app.clone();
+  builder = builder.on_download(move |_wv, event| {
+    mgr_dl.handle_download_event(&app_dl, event)
+  });
   // Popup di dalam popup (mis. langkah OAuth berikutnya) diperlakukan sama.
   let app_nested = app.clone();
   let profile_nested = profile_dir;
@@ -151,6 +166,7 @@ fn open_account_popup(
   let tz_nested = timezone;
   builder = builder.on_new_window(move |u, f| {
     open_account_popup(
+      Arc::clone(&mgr),
       &app_nested,
       u,
       f,
@@ -167,6 +183,10 @@ fn open_account_popup(
 
 pub struct AppManager {
   inner: Mutex<InnerState>,
+  /// Cache folder unduhan pilihan user (kosong = Downloads bawaan).
+  /// Handler download berjalan sinkron, jadi tidak bisa menunggu Mutex
+  /// async InnerState; cache ini diperbarui saat pengaturan diubah.
+  download_dir_cache: std::sync::Mutex<String>,
 }
 
 impl AppManager {
@@ -184,6 +204,7 @@ impl AppManager {
       .filter(|id| store.accounts.iter().any(|a| &a.id == id))
       .or_else(|| store.accounts.first().map(|a| a.id.clone()));
     let active_group_id = store.group_chats.first().map(|g| g.id.clone());
+    let initial_download_dir = store.settings.download_dir.clone();
 
     Self {
       inner: Mutex::new(InnerState {
@@ -221,6 +242,7 @@ impl AppManager {
         pending_dl_by_url: HashMap::new(),
         relay_state: RelayState::idle(17420),
       }),
+      download_dir_cache: std::sync::Mutex::new(initial_download_dir),
     }
   }
 
@@ -433,22 +455,73 @@ impl AppManager {
     serde_json::from_str::<Value>(&raw).ok()
   }
 
-  fn unique_downloads_dest(suggested: &str) -> PathBuf {
+  /// Folder tujuan unduhan efektif: pilihan user di Pengaturan bila
+  /// terisi dan bisa dibuat, selain itu folder Downloads bawaan.
+  fn effective_download_dir(&self) -> PathBuf {
+    let chosen = self
+      .download_dir_cache
+      .lock()
+      .map(|g| g.trim().to_string())
+      .unwrap_or_default();
+    if !chosen.is_empty() {
+      let dir = PathBuf::from(&chosen);
+      if fs::create_dir_all(&dir).is_ok() {
+        return dir;
+      }
+    }
     let dl_dir = dirs::download_dir().unwrap_or_else(|| std::env::temp_dir());
     let _ = fs::create_dir_all(&dl_dir);
-    let clean: String = suggested
+    dl_dir
+  }
+
+  fn set_download_dir_cache(&self, dir: &str) {
+    if let Ok(mut g) = self.download_dir_cache.lock() {
+      *g = dir.to_string();
+    }
+  }
+
+  /// Nama file aman dari server: buang komponen path (anti traversal),
+  /// karakter terlarang Windows, karakter kontrol, titik/spasi di ujung,
+  /// dan nama cadangan Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+  fn sanitize_download_filename(suggested: &str) -> String {
+    let base = suggested
       .trim()
+      .rsplit(['/', '\\'])
+      .next()
+      .unwrap_or("")
+      .trim();
+    let clean: String = base
       .chars()
       .map(|c| match c {
-        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        c if (c as u32) < 0x20 => '_',
         _ => c,
       })
       .collect();
-    let safe = if clean.is_empty() {
-      format!("muse-file-{}", now_ms())
+    let trimmed = clean.trim().trim_end_matches(['.', ' ']).trim_start_matches('.');
+    if trimmed.is_empty() {
+      return format!("muse-file-{}", now_ms());
+    }
+    let stem_upper = trimmed
+      .split('.')
+      .next()
+      .unwrap_or("")
+      .to_ascii_uppercase();
+    let reserved = matches!(
+      stem_upper.as_str(),
+      "CON" | "PRN" | "AUX" | "NUL"
+    ) || (stem_upper.len() == 4
+      && (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+      && stem_upper[3..].chars().all(|c| c.is_ascii_digit() && c != '0'));
+    if reserved {
+      format!("_{trimmed}")
     } else {
-      clean
-    };
+      trimmed.to_string()
+    }
+  }
+
+  fn unique_downloads_dest(dl_dir: &std::path::Path, suggested: &str) -> PathBuf {
+    let safe = Self::sanitize_download_filename(suggested);
     let mut candidate = dl_dir.join(&safe);
     if !candidate.exists() {
       return candidate;
@@ -472,7 +545,10 @@ impl AppManager {
         return candidate;
       }
     }
-    candidate
+    match &ext {
+      Some(e) => dl_dir.join(format!("{stem}-{}.{e}", now_ms())),
+      None => dl_dir.join(format!("{stem}-{}", now_ms())),
+    }
   }
 
   fn normalized_proxy_key(acc: &MuseAccountRecord) -> String {
@@ -714,8 +790,10 @@ impl AppManager {
     // akun dibuka sebagai popup bersesi akun yang sama (lihat
     // open_account_popup); tanpa ini permintaan new-window ditolak diam-diam.
     let app_popup = app.clone();
+    let mgr_popup = Arc::clone(self);
     builder = builder.on_new_window(move |u, f| {
       open_account_popup(
+        Arc::clone(&mgr_popup),
         &app_popup,
         u,
         f,
@@ -823,7 +901,8 @@ impl AppManager {
               .map(|s| s.to_string())
           })
           .unwrap_or_else(|| format!("muse-file-{}", now_ms()));
-        let dest = Self::unique_downloads_dest(&suggested);
+        let dl_dir = self.effective_download_dir();
+        let dest = Self::unique_downloads_dest(&dl_dir, &suggested);
         *destination = dest.clone();
         let dl_id = uuid::Uuid::new_v4().to_string();
         let url_key = url.as_str().to_string();
@@ -833,6 +912,8 @@ impl AppManager {
           .unwrap_or("file")
           .to_string();
         let path_str = dest.to_string_lossy().to_string();
+        let dir_str = dl_dir.to_string_lossy().to_string();
+        let fname_notice = fname.clone();
 
         let mgr = Arc::clone(self);
         let app_c = app.clone();
@@ -859,6 +940,7 @@ impl AppManager {
             if st.downloads.len() > 12 {
               st.downloads.truncate(12);
             }
+            st.notice = Some(format!("正在下载 {fname_notice} 到 {dir_str}"));
           }
           mgr.emit_snapshot(&app_c).await;
           // Poll on-disk file growth every 180ms while downloading so Telegram-style pill updates live!
@@ -908,6 +990,20 @@ impl AppManager {
               .and_then(VecDeque::pop_front);
             if let Some((dl_id, planned)) = popped {
               let final_path = path.unwrap_or(planned);
+              let done_name = final_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+              let done_dir = final_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+              st.notice = Some(if success {
+                format!("下载完成：{done_name}（{done_dir}）")
+              } else {
+                format!("下载失败：{done_name}")
+              });
               let final_size = fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
               if let Some(item) = st.downloads.iter_mut().find(|d| d.id == dl_id) {
                 item.path = final_path.to_string_lossy().to_string();
@@ -1974,8 +2070,7 @@ impl AppManager {
             let _ = open::that(PathBuf::from(p).parent().unwrap_or(std::path::Path::new(".")));
           }
         } else {
-          let dl = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
-          let _ = open::that(dl);
+          let _ = open::that(self.effective_download_dir());
         }
         Ok(Value::Bool(true))
       }
@@ -1998,6 +2093,35 @@ impl AppManager {
           st.downloads.retain(|d| d.status == "downloading");
         }
         Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+      }
+
+      "pickDownloadDir" => {
+        let current = self.effective_download_dir();
+        let picked = rfd::FileDialog::new()
+          .set_directory(&current)
+          .pick_folder();
+        if let Some(dir) = picked {
+          let dir_str = dir.to_string_lossy().to_string();
+          {
+            let mut st = self.inner.lock().await;
+            st.store.settings.download_dir = dir_str.clone();
+            st.notice = Some(format!("下载文件夹已设为 {dir_str}"));
+          }
+          self.set_download_dir_cache(&dir_str);
+          Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+        } else {
+          Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
+        }
+      }
+
+      "resetDownloadDir" => {
+        {
+          let mut st = self.inner.lock().await;
+          st.store.settings.download_dir = String::new();
+          st.notice = Some("下载文件夹已恢复为系统下载文件夹".into());
+        }
+        self.set_download_dir_cache("");
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       "updateRelayConfig" => {
@@ -2857,6 +2981,16 @@ impl AppManager {
           if let Some(acu) = arg0.get("autoCheckUpdates").and_then(|v| v.as_bool()) {
             st.store.settings.auto_check_updates = acu;
           }
+          if let Some(dd) = arg0.get("downloadDir").and_then(|v| v.as_str()) {
+            st.store.settings.download_dir = dd.trim().to_string();
+          }
+        }
+        {
+          let dd = {
+            let st = self.inner.lock().await;
+            st.store.settings.download_dir.clone()
+          };
+          self.set_download_dir_cache(&dd);
         }
         self.sync_plugins_to_all(app).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
