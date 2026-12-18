@@ -232,11 +232,34 @@ enum MemberTurnOutcome {
 /// URL yang boleh dibuka jendela popup akun: HTTPS saja, plus about:blank
 /// (alur OAuth sering membuka about:blank dulu lalu mengarahkannya).
 /// Skema lain (file:, javascript:, data:, aplikasi eksternal) ditolak.
+fn is_direct_media_url(url: &Url) -> bool {
+  let path = url.path().to_ascii_lowercase();
+  [
+    ".mp4", ".m4v", ".webm", ".mov", ".mp3", ".m4a", ".wav", ".ogg", ".oga",
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+  ]
+  .iter()
+  .any(|ext| path.ends_with(ext))
+}
+
 fn popup_url_allowed(url: &Url) -> bool {
   // blob: diizinkan agar tautan unduhan/pratinjau video/file di chat yang
   // dibuka sebagai jendela baru tetap bisa diputar/diunduh di popup
   // (blob terikat origin akun yang sama, popup memakai profil yang sama).
-  if url.scheme() == "https" || url.scheme() == "blob" || url.as_str() == "about:blank" {
+  // about:srcdoc dipakai iframe pratinjau pemutar; menolaknya membuat
+  // preview video gagal diam-diam.
+  if url.scheme() == "https"
+    || url.scheme() == "blob"
+    || url.as_str() == "about:blank"
+    || url.as_str() == "about:srcdoc"
+  {
+    return true;
+  }
+  // File media langsung lewat http (mis. tautan video/file chat lama)
+  // diizinkan supaya preview/unduhan tetap jalan; permintaan tetap
+  // keluar lewat proxy/jembatan akun yang sama. Halaman http biasa
+  // tetap ditolak (dengan notice, lihat notify_blocked_navigation).
+  if url.scheme() == "http" && is_direct_media_url(url) {
     return true;
   }
   // data: hanya untuk media/dokumen pratinjau (video/audio/gambar/PDF),
@@ -363,6 +386,39 @@ fn media_permission_response(
   }
 }
 
+/// Notice kegagalan yang terlihat user (sumber Mandarin, diterjemahkan
+/// kamus i18n EN/ID seperti notice lain). Dipakai supaya penolakan
+/// navigasi/popup tidak lagi diam-diam. Hanya skema yang disebut,
+/// bukan URL penuh (bisa memuat token tautan unduhan).
+fn notify_notice(mgr: &Arc<AppManager>, app: &AppHandle, msg: String) {
+  let mgr_c = Arc::clone(mgr);
+  let app_c = app.clone();
+  tauri::async_runtime::spawn(async move {
+    {
+      let mut st = mgr_c.inner.lock().await;
+      st.notice = Some(msg);
+    }
+    mgr_c.emit_snapshot(&app_c).await;
+  });
+}
+
+fn notify_blocked_navigation(mgr: &Arc<AppManager>, app: &AppHandle, url: &Url) {
+  // about:/blob:/data: media yang ditolak adalah urusan internal
+  // pemutar; yang perlu dijelaskan ke user adalah tautan http/skema
+  // eksternal yang benar-benar dia klik.
+  if matches!(url.scheme(), "about" | "blob") {
+    return;
+  }
+  notify_notice(
+    mgr,
+    app,
+    format!(
+      "已阻止打开不安全链接（{}），下载/预览未执行",
+      url.scheme()
+    ),
+  );
+}
+
 /// Buka permintaan new-window dari webview akun sebagai jendela popup Tauri
 /// yang membawa sesi akun yang sama: data directory (cookie/storage),
 /// proxy efektif (termasuk jembatan lokal), dan timezone akun itu.
@@ -385,8 +441,23 @@ fn open_account_popup(
   timezone: Option<String>,
 ) -> tauri::webview::NewWindowResponse<tauri::Wry> {
   if !popup_url_allowed(&url) {
+    notify_blocked_navigation(&mgr, app, &url);
     return tauri::webview::NewWindowResponse::Deny;
   }
+  // Akun berproxy (jembatan bertoken): popup TIDAK boleh mulai memuat
+  // URL jaringan sebelum handler token terpasang, kalau tidak
+  // permintaan pertama kena 407 dan unduhan/preview/connect gagal.
+  // Popup ditahan di about:blank, handler dipasang, baru dinavigasikan
+  // ke tujuan di jendela yang sama sehingga relasi opener OAuth tetap
+  // utuh. Target blob:/data: tidak menyentuh jaringan (tidak ada 407)
+  // dan harus dimuat langsung agar blob opener tetap ter-resolve.
+  let hold_for_bridge = bridge_auth.is_some()
+    && matches!(url.scheme(), "https" | "http");
+  let initial_url = if hold_for_bridge {
+    Url::parse("about:blank").unwrap()
+  } else {
+    url.clone()
+  };
   let n = POPUP_COUNTER.fetch_add(1, Ordering::SeqCst);
   let label = format!("acc-popup-{n}");
   // Daftarkan sebelum build supaya evict/hapus akun yang terjadi
@@ -396,7 +467,7 @@ fn open_account_popup(
   let mut builder = tauri::WebviewWindowBuilder::new(
     app,
     label.clone(),
-    tauri::WebviewUrl::External(url),
+    tauri::WebviewUrl::External(initial_url),
   )
   .title("Muse Switcher")
   .inner_size(980.0, 760.0)
@@ -410,7 +481,17 @@ fn open_account_popup(
   // environment WebView2 popup konsisten dengan opener-nya.
   .additional_browser_args(&browser_args)
   .on_permission_request(|_wv, kind| media_permission_response(kind))
-  .on_navigation(|u| popup_url_allowed(u))
+  .on_navigation({
+    let mgr_nav = Arc::clone(&mgr);
+    let app_nav = app.clone();
+    move |u| {
+      let allowed = popup_url_allowed(u);
+      if !allowed {
+        notify_blocked_navigation(&mgr_nav, &app_nav, u);
+      }
+      allowed
+    }
+  })
   .on_document_title_changed(|window, title| {
     if !title.trim().is_empty() {
       let _ = window.set_title(&title);
@@ -458,13 +539,44 @@ fn open_account_popup(
   match builder.build() {
     Ok(window) => {
       // Popup memakai token jembatan yang sama dengan webview akunnya.
-      // Handler dipasang segera sesudah build; kredensial proxy yang
-      // sudah dijawab webview akun biasanya tersimpan di profil yang
-      // sama, jadi popup tidak menantang ulang.
+      // Bila ditahan di about:blank, navigasi ke tujuan hanya sesudah
+      // handler token terkonfirmasi terpasang di callback ini; gagal
+      // pasang = popup ditutup dengan notice, bukan dibiarkan kena 407
+      // atau jatuh ke IP rumah.
       if let Some(auth) = bridge_auth {
-        let _ = window.with_webview(move |platform| {
-          let _ = install_bridge_auth_handler(platform, &auth);
+        let win_c = window.clone();
+        let mgr_c = Arc::clone(&mgr);
+        let app_c = app.clone();
+        let target = url.clone();
+        let queued = window.with_webview(move |platform| {
+          let installed = install_bridge_auth_handler(platform, &auth);
+          if installed {
+            if hold_for_bridge && win_c.navigate(target).is_err() {
+              notify_notice(
+                &mgr_c,
+                &app_c,
+                "打开下载/预览窗口失败，请重试".to_string(),
+              );
+              let _ = win_c.close();
+            }
+          } else {
+            notify_notice(
+              &mgr_c,
+              &app_c,
+              "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连"
+                .to_string(),
+            );
+            let _ = win_c.close();
+          }
         });
+        if queued.is_err() {
+          notify_notice(
+            &mgr,
+            app,
+            "打开下载/预览窗口失败，请重试".to_string(),
+          );
+          let _ = window.close();
+        }
       }
       // Popup yang ditutup user (atau window.close() dari halaman
       // connect) dibersihkan dari registry.
@@ -480,6 +592,7 @@ fn open_account_popup(
     }
     Err(_) => {
       unregister_popup(&popups, &account_id, &label);
+      notify_notice(&mgr, app, "打开下载/预览窗口失败，请重试".to_string());
       tauri::webview::NewWindowResponse::Deny
     }
   }
@@ -1172,13 +1285,22 @@ impl AppManager {
     // argumen bawaan wry + --proxy-server ditulis ulang (lihat
     // account_browser_args) supaya proxy/jembatan tidak hilang.
     let browser_args = account_browser_args(effective_proxy.as_ref());
+    let mgr_nav = Arc::clone(self);
+    let app_nav = app.clone();
     builder = builder
       .additional_browser_args(&browser_args)
       .on_permission_request(|_wv, kind| media_permission_response(kind))
       // Navigasi webview akun dibatasi seperti popup: https, about:blank,
-      // blob, dan data media saja. http/file/skema lain ditolak supaya
-      // halaman akun tidak bisa diarahkan keluar jalur aman/proxy.
-      .on_navigation(|u| popup_url_allowed(u));
+      // blob, data media, dan file media http langsung. Halaman http/
+      // file/skema lain ditolak dengan notice supaya halaman akun tidak
+      // bisa diarahkan keluar jalur aman/proxy dan user tahu sebabnya.
+      .on_navigation(move |u| {
+        let allowed = popup_url_allowed(u);
+        if !allowed {
+          notify_blocked_navigation(&mgr_nav, &app_nav, u);
+        }
+        allowed
+      });
 
     // Tautan connect konektor/OAuth dan target=_blank lain dari halaman
     // akun dibuka sebagai popup bersesi akun yang sama (lihat
@@ -1459,7 +1581,7 @@ impl AppManager {
                 st.notice = Some(if success {
                   format!("下载完成：{done_name}（{done_dir}）")
                 } else {
-                  format!("下载失败：{done_name}")
+                  format!("下载失败：{done_name}（网络或代理中断，请重试）")
                 });
               }
               if let Some(item) = st.downloads.iter_mut().find(|d| d.id == dl_id) {
@@ -1475,7 +1597,7 @@ impl AppManager {
                     item.error = None;
                   } else {
                     item.status = "error".into();
-                    item.error = Some("下载未完成".into());
+                    item.error = Some("下载未完成（网络或代理中断，请重试）".into());
                   }
                   item.updated_at_ms = now_ms();
                 }
