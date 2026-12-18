@@ -79,6 +79,8 @@ const EXACT_PHRASES: Record<string, string> = {
     "Silently check GitHub Releases on launch and show a subtle badge when an update is ready.",
   "常规与保活": "General & Memory",
   "工具权限自动审批（Muse 前台与后台保活账号）": "Auto-Approve Tool Permissions (Active & Warm Accounts)",
+  "自动点击授权按钮，严格拦截删除、退出、支付、改密等高危操作。":
+    "Automatically click allow buttons, while strictly blocking high-risk actions such as delete, sign-out, payment, and password changes.",
   "自动点击单次授权按钮（「允许一次」「允许」等），严格拦截删除、退出、支付、改密等高危操作。":
     "Automatically click one-time allow buttons while blocking destructive, sign-out, payment, and password actions.",
   "同网络最大预热账号数": "Max Warm Accounts on Same Network",

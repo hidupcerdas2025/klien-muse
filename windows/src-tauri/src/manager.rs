@@ -89,6 +89,14 @@ struct InnerState {
 }
 
 static POPUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+// Label webview akun wajib unik per pembuatan: sesudah sakelar
+// diagnostik/proxy/timezone diubah, webview lama ditutup lalu akun
+// langsung dibuka ulang dengan label lama yang sama ("acc-{id}").
+// Penutupan child webview bersifat asinkron dan labelnya bisa masih
+// terdaftar, sehingga add_child gagal dan akun stuck tidak bisa
+// dibuka sampai aplikasi direstart. Counter ini membuat label baru
+// selalu berbeda; semua pemakai label membaca entry.webview_label.
+static ACCOUNT_VIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Kredensial acak jembatan proxy satu akun (lihat proxy_bridge).
 /// Hanya hidup di memori selama webview akun itu ada; tidak pernah
@@ -1327,7 +1335,12 @@ impl AppManager {
     close_account_popups(app, popups, account_id);
     if let Some(rem) = st.warm_pool.remove(account_id) {
       if let Some(wv) = app.get_webview(&rem.webview_label) {
-        let _ = wv.close();
+        let _ = wv.hide();
+        if let Err(e) = wv.close() {
+          download_log(&format!(
+            "tutup webview akun {account_id} gagal: {e}"
+          ));
+        }
       }
     }
     if let Some(bridge) = st.proxy_bridges.remove(account_id) {
@@ -1379,12 +1392,25 @@ impl AppManager {
         .cloned()
         .ok_or_else(|| "账号不存在".to_string())?;
       if let Some(entry) = st.warm_pool.get_mut(account_id) {
-        entry.last_used_ms = now_ms();
         let lbl = entry.webview_label.clone();
-        if foreground {
-          Self::apply_layout_locked(app, &mut st);
+        if app.get_webview(&lbl).is_some() {
+          entry.last_used_ms = now_ms();
+          if foreground {
+            Self::apply_layout_locked(app, &mut st);
+          }
+          return Ok(lbl);
         }
-        return Ok(lbl);
+        // Entri warm_pool menunjuk webview yang sudah tidak ada
+        // (mis. tertutup di luar jalur close_account_view_locked):
+        // jangan kembalikan label mati yang membuat akun stuck
+        // kosong; buang entri + jembatannya dan buat ulang di bawah.
+        st.warm_pool.remove(account_id);
+        if let Some(bridge) = st.proxy_bridges.remove(account_id) {
+          bridge.shutdown();
+        }
+        download_log(&format!(
+          "webview akun {account_id} entri warm mati dibuang, dibuat ulang"
+        ));
       }
       Self::release_same_proxy_peers_locked(app, &self.popup_registry, &mut st, account_id, true);
       while st.warm_pool.len() >= MAX_WARM_VIEWS {
@@ -1405,7 +1431,8 @@ impl AppManager {
     };
     let _ = existing_label;
 
-    let label = format!("acc-{}", acc.id);
+    let view_n = ACCOUNT_VIEW_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let label = format!("acc-{}-{view_n}", acc.id);
     let main_win = app
       .get_window("main")
       .ok_or_else(|| "主窗口不存在".to_string())?;
@@ -2540,7 +2567,12 @@ impl AppManager {
           st.store.last_active_account_id = Some(id.clone());
           st.active_section = "accounts".into();
         }
-        let _ = self.ensure_account_view(app, &id, true).await;
+        if let Err(e) = self.ensure_account_view(app, &id, true).await {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!(
+            "Akun gagal dibuka: {e}. Klik akunnya lagi untuk mencoba membuka."
+          ));
+        }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
@@ -2627,7 +2659,12 @@ impl AppManager {
         }
         if needs_recreate || !imported_cookies.is_empty() {
           let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
-          let _ = self.ensure_account_view(app, &id, is_fg).await;
+          if let Err(e) = self.ensure_account_view(app, &id, is_fg).await {
+            let mut st = self.inner.lock().await;
+            st.notice = Some(format!(
+              "Konfigurasi tersimpan, tetapi akun gagal dibuka ulang: {e}. Klik akunnya lagi untuk mencoba membuka."
+            ));
+          }
           if !imported_cookies.is_empty() {
             self.inject_cookies_via_js(app, &id, &imported_cookies).await;
           }
