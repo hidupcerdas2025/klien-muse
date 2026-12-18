@@ -264,7 +264,7 @@ async fn handle_client(
     let Some(host) = url.host_str().map(str::to_string) else {
       return reply_error(&mut client, "400 Bad Request").await;
     };
-    let port = url.port_or_known_port().unwrap_or(80);
+    let port = url.port_or_known_default().unwrap_or(80);
     let mut remote = match connect_upstream(&upstream, &host, port).await {
       Ok(s) => s,
       Err(_) => return reply_error(&mut client, "502 Bad Gateway").await,
