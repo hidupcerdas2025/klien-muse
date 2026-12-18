@@ -2854,3 +2854,24 @@ code {
   gap: 6px;
   border-bottom: 1px solid var(--border);
 }
+
+/* Ceklis diagnostik di form akun: area klik label + kotak selalu aktif,
+   tidak tertutup lapisan lain di dalam modal. */
+.diag-check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+  pointer-events: auto;
+  user-select: none;
+}
+.diag-check input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  cursor: pointer;
+  pointer-events: auto;
+}
