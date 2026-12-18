@@ -36,6 +36,15 @@ use tokio::sync::Notify;
 use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// Timeout koneksi upstream ke proxy penyedia lebih longgar dari header
+// lokal: log jembatan live menunjukkan sesekali "socks5 timeout" ke
+// hatch.metaaivm.com (host koneksi chat/media situs) pada akun berproxy,
+// dan Save video akun itu tidak pernah dimulai situs sedangkan akun
+// tanpa proxy berhasil. 30 detik + satu kali coba ulang ke proxy yang
+// sama memberi kesempatan handshake SOCKS5/HTTP yang lambat; TIDAK ada
+// jalur cadangan ke IP PC/rumah bila keduanya gagal.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_MAX_ATTEMPTS: u32 = 2;
 
 // Log diagnostik jembatan ke %TEMP%\muse-switcher-bridge.log (Windows) /
 // $TMPDIR (lainnya). Hanya metode, host:port tujuan, hasil, byte, durasi —
@@ -474,14 +483,11 @@ async fn relay(
   }
 }
 
-async fn connect_upstream(
+async fn connect_upstream_once(
   upstream: &Upstream,
   dest_host: &str,
   dest_port: u16,
 ) -> std::io::Result<(TcpStream, Vec<u8>)> {
-  // Tujuan IPv6 bisa datang berbentuk "[::1]"; koneksi SOCKS/authority
-  // butuh bentuk tanpa kurung (kurung ditambah lagi hanya di authority).
-  let dest_host = dest_host.trim_start_matches('[').trim_end_matches(']');
   match upstream {
     Upstream::Socks5 {
       host,
@@ -490,7 +496,7 @@ async fn connect_upstream(
       password,
     } => {
       tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        UPSTREAM_CONNECT_TIMEOUT,
         socks5_connect(host, *port, username, password, dest_host, dest_port),
       )
       .await
@@ -504,13 +510,66 @@ async fn connect_upstream(
       password,
     } => {
       tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        UPSTREAM_CONNECT_TIMEOUT,
         http_proxy_connect(host, *port, username, password, dest_host, dest_port),
       )
       .await
       .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http proxy timeout"))?
     }
   }
+}
+
+async fn connect_upstream(
+  upstream: &Upstream,
+  dest_host: &str,
+  dest_port: u16,
+) -> std::io::Result<(TcpStream, Vec<u8>)> {
+  // Tujuan IPv6 bisa datang berbentuk "[::1]"; koneksi SOCKS/authority
+  // butuh bentuk tanpa kurung (kurung ditambah lagi hanya di authority).
+  let dest_host = dest_host.trim_start_matches('[').trim_end_matches(']');
+  let mut last_err: Option<std::io::Error> = None;
+  for attempt in 1..=UPSTREAM_MAX_ATTEMPTS {
+    let started = Instant::now();
+    match connect_upstream_once(upstream, dest_host, dest_port).await {
+      Ok(pair) => {
+        if attempt > 1 {
+          bridge_log(format!(
+            "upstream {dest_host}:{dest_port} coba-ulang ke-{attempt} berhasil {:?}",
+            started.elapsed()
+          ));
+        }
+        return Ok(pair);
+      }
+      Err(e) => {
+        // Penolakan autentikasi/metode tidak akan berubah dengan coba
+        // ulang; langsung menyerah supaya kegagalan kredensial cepat
+        // terlihat. Timeout/gagal jaringan dicoba sekali lagi, tetap
+        // ke proxy akun yang sama — tidak pernah fallback IP PC/rumah.
+        let msg = e.to_string();
+        let fatal = msg.contains("auth rejected")
+          || msg.contains("no acceptable method")
+          || msg.contains("credentials too long");
+        if fatal || attempt == UPSTREAM_MAX_ATTEMPTS {
+          if attempt > 1 {
+            bridge_log(format!(
+              "upstream {dest_host}:{dest_port} coba-ulang ke-{attempt} tetap gagal {:?}: {e}",
+              started.elapsed()
+            ));
+          }
+          return Err(e);
+        }
+        bridge_log(format!(
+          "upstream {dest_host}:{dest_port} percobaan ke-{attempt} gagal {:?}: {e}; coba ulang sekali ke proxy yang sama",
+          started.elapsed()
+        ));
+        last_err = Some(e);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+      }
+    }
+  }
+  Err(last_err.unwrap_or_else(|| {
+    std::io::Error::new(std::io::ErrorKind::Other, "upstream connect gagal")
+  }))
 }
 
 async fn socks5_connect(

@@ -74,6 +74,8 @@ const EN_TO_ID: Record<string, string> = {
   "Silently check GitHub Releases on launch and show a subtle badge when an update is ready.": "Periksa GitHub Releases diam-diam saat aplikasi dibuka dan tampilkan lencana kecil bila ada pembaruan.",
   "General & Memory": "Umum & Memori",
   "Auto-Approve Tool Permissions (Active & Warm Accounts)": "Setujui Otomatis Izin Tool (Akun Aktif & Siaga)",
+  "Automatically click allow buttons, while strictly blocking high-risk actions such as delete, sign-out, payment, and password changes.":
+    "Mengklik tombol izinkan secara otomatis, sambil memblokir ketat tindakan berisiko tinggi seperti menghapus, keluar akun, pembayaran, dan mengganti kata sandi.",
   "Automatically click one-time allow buttons while blocking destructive, sign-out, payment, and password actions.": "Klik tombol izinkan sekali secara otomatis, sambil memblokir tindakan merusak, keluar akun, pembayaran, dan kata sandi.",
   "Max Warm Accounts on Same Network": "Maks. Akun Siaga di Jaringan yang Sama",
   "Accounts without dedicated proxies share one network exit. Default keeps at most 2 recent accounts warm; accounts with custom proxies are unaffected.": "Akun tanpa proxy khusus berbagi satu jalur keluar jaringan. Bawaan menjaga maks. 2 akun terakhir tetap siaga; akun berproxy khusus tidak terpengaruh.",
