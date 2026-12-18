@@ -6,9 +6,15 @@
 // walaupun Tes Koneksi dari backend berhasil.
 //
 // Modul ini menjalankan listener HTTP proxy di 127.0.0.1 port acak khusus
-// untuk satu akun. WebView diarahkan ke http://127.0.0.1:<port> (tanpa
-// password), dan setiap koneksi diteruskan lewat proxy penyedia dengan
-// autentikasi yang benar:
+// untuk satu akun. WebView diarahkan ke http://127.0.0.1:<port>, dan
+// setiap koneksi diteruskan lewat proxy penyedia dengan autentikasi yang
+// benar. Listener sendiri mewajibkan Proxy-Authorization Basic dengan
+// username/password acak yang dibuat baru tiap jembatan dimulai: hanya
+// webview akun itu (dan popup-nya) yang diberi kredensialnya lewat
+// handler BasicAuthenticationRequested WebView2, sehingga proses lokal
+// lain yang menemukan port loopback ini tidak bisa ikut memakai IP
+// residential klien. Koneksi tanpa token yang benar ditolak 407 dan
+// tidak pernah diteruskan; tidak ada jalur cadangan ke IP rumah.
 //   - socks5:// / socks5h:// -> klien SOCKS5 manual (RFC 1928 + RFC 1929)
 //   - http://                -> HTTP proxy dengan Proxy-Authorization
 // Proxy https:// berpassword tidak dijembatani (butuh TLS ke proxy);
@@ -74,8 +80,32 @@ enum Upstream {
 /// koneksi baru dan menutup koneksi yang sedang berjalan.
 pub struct BridgeHandle {
   pub port: u16,
+  /// Kredensial acak jembatan ini. Hanya untuk handler autentikasi
+  /// webview akun/popup-nya; tidak boleh masuk log/notice/UI.
+  pub username: String,
+  pub password: String,
   shutdown_flag: Arc<AtomicBool>,
   shutdown_notify: Arc<Notify>,
+}
+
+fn random_hex(bytes: usize) -> String {
+  use rand::RngCore as _;
+  let mut buf = vec![0u8; bytes];
+  rand::rngs::OsRng.fill_bytes(&mut buf);
+  buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bandingkan tanpa bocor posisi beda lewat waktu (token lokal, tapi
+/// murah untuk dilakukan dengan benar).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for i in 0..a.len() {
+    diff |= a[i] ^ b[i];
+  }
+  diff == 0
 }
 
 impl BridgeHandle {
@@ -176,16 +206,31 @@ pub async fn start_bridge(px: &Url) -> Result<BridgeHandle, String> {
     .local_addr()
     .map(|a| a.port())
     .map_err(|_| "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连".to_string())?;
+  // Token baru tiap jembatan dimulai: jembatan lama yang sudah mati
+  // tidak meninggalkan kredensial yang masih berlaku.
+  let username = format!("bridge-{}", random_hex(8));
+  let password = random_hex(16);
+  let expected_auth: Arc<str> = Arc::from(format!(
+    "Basic {}",
+    STANDARD.encode(format!("{username}:{password}"))
+  ));
   let signal: ShutdownSignal = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
-  tokio::spawn(accept_loop(listener, upstream, signal.clone()));
+  tokio::spawn(accept_loop(listener, upstream, expected_auth, signal.clone()));
   Ok(BridgeHandle {
     port,
+    username,
+    password,
     shutdown_flag: signal.0,
     shutdown_notify: signal.1,
   })
 }
 
-async fn accept_loop(listener: TcpListener, upstream: Upstream, signal: ShutdownSignal) {
+async fn accept_loop(
+  listener: TcpListener,
+  upstream: Upstream,
+  expected_auth: Arc<str>,
+  signal: ShutdownSignal,
+) {
   loop {
     tokio::select! {
       _ = wait_shutdown(&signal) => {
@@ -198,9 +243,10 @@ async fn accept_loop(listener: TcpListener, upstream: Upstream, signal: Shutdown
               continue; // hanya loopback, selebihnya ditolak diam-diam
             }
             let up = upstream.clone();
+            let auth = Arc::clone(&expected_auth);
             let rx = signal.clone();
             tokio::spawn(async move {
-              let _ = handle_client(client, up, rx).await;
+              let _ = handle_client(client, up, auth, rx).await;
             });
           }
           Err(_) => {
@@ -266,6 +312,7 @@ fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
 async fn handle_client(
   mut client: TcpStream,
   upstream: Upstream,
+  expected_auth: Arc<str>,
   signal: ShutdownSignal,
 ) -> std::io::Result<()> {
   let (header, rest) = tokio::time::timeout(CONNECT_TIMEOUT, read_headers(&mut client))
@@ -278,6 +325,26 @@ async fn handle_client(
   let method = parts.next().unwrap_or("").to_ascii_uppercase();
   let target = parts.next().unwrap_or("").to_string();
   let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+
+  // Token jembatan wajib untuk semua metode (CONNECT maupun
+  // absolute-URI). WebView menjawab tantangan 407 lewat handler
+  // BasicAuthenticationRequested dengan kredensial acak jembatan ini;
+  // proses lokal lain tidak memilikinya dan berhenti di sini. Header
+  // yang diterima tidak pernah ditulis ke log.
+  let presented_auth = header_text.lines().skip(1).find_map(|line| {
+    let (name, value) = line.split_once(':')?;
+    if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+      Some(value.trim())
+    } else {
+      None
+    }
+  });
+  let authorized = presented_auth
+    .map(|v| constant_time_eq(v.as_bytes(), expected_auth.as_bytes()))
+    .unwrap_or(false);
+  if !authorized {
+    return reply_proxy_auth_required(&mut client).await;
+  }
 
   if method == "CONNECT" {
     let Some((host, port)) = split_host_port(&target, 443) else {
@@ -380,6 +447,14 @@ async fn handle_client(
   } else {
     reply_error(&mut client, "400 Bad Request").await
   }
+}
+
+async fn reply_proxy_auth_required(client: &mut TcpStream) -> std::io::Result<()> {
+  let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+              Proxy-Authenticate: Basic realm=\"muse-bridge\"\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n";
+  client.write_all(resp.as_bytes()).await?;
+  client.shutdown().await
 }
 
 async fn reply_error(client: &mut TcpStream, status: &str) -> std::io::Result<()> {
