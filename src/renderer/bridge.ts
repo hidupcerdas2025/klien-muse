@@ -78,6 +78,8 @@ export interface MuseDesktopApi {
   openMuseSpaces: (accountId: string) => Promise<ManagerSnapshot>;
   openExternalUrl: (url: string) => Promise<void>;
   revealDownload: (path?: string) => Promise<boolean>;
+  pickDownloadDir: () => Promise<ManagerSnapshot>;
+  resetDownloadDir: () => Promise<ManagerSnapshot>;
   cancelDownload: (id: string) => Promise<ManagerSnapshot>;
   clearFinishedDownloads: () => Promise<ManagerSnapshot>;
   injectTextToActiveMuse: (
@@ -279,6 +281,8 @@ export function createNativeMuseApi(): MuseDesktopApi {
     openMuseSpaces: (accountId) => invoke("openMuseSpaces", accountId),
     openExternalUrl: (url) => invoke("openExternalUrl", url),
     revealDownload: (path) => invoke("revealDownload", path ?? ""),
+    pickDownloadDir: () => invoke("pickDownloadDir"),
+    resetDownloadDir: () => invoke("resetDownloadDir"),
     cancelDownload: (id) => invoke("cancelDownload", id),
     clearFinishedDownloads: () => invoke("clearFinishedDownloads"),
     injectTextToActiveMuse: (text, autoSubmit) => invoke("injectTextToActiveMuse", text, Boolean(autoSubmit)),

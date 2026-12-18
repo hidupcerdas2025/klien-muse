@@ -628,6 +628,9 @@ pub struct AppSettings {
   pub silent_sync_interval_mins: i32,
   #[serde(default)]
   pub skills_watch_dir: String,
+  /// Folder tujuan unduhan dari chat; kosong = folder Downloads bawaan.
+  #[serde(default)]
+  pub download_dir: String,
   #[serde(default)]
   pub webdav: WebDavConfig,
   #[serde(default = "default_true")]
@@ -662,6 +665,7 @@ impl Default for AppSettings {
       desktop_notifications: true,
       silent_sync_interval_mins: 15,
       skills_watch_dir: String::new(),
+      download_dir: String::new(),
       webdav: WebDavConfig::default(),
       auto_check_updates: true,
       relay: RelayConfig::default(),

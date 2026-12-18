@@ -2154,6 +2154,16 @@ function renderSettingsStage(): string {
             </div>
             <div class="toggle-row">
               <div>
+                <strong>${tri("下载文件夹", "Download Folder", "Folder Unduhan")}</strong>
+                <small>${tri("聊天中下载的视频与文件保存到此文件夹；未选择时使用系统下载文件夹。", "Videos and files downloaded from chat are saved here; defaults to the system Downloads folder.", "Video dan file yang diunduh dari chat tersimpan di folder ini; bila belum dipilih memakai folder Downloads bawaan.")}<br/><code>${esc(st.downloadDir || tri("系统下载文件夹（默认）", "System Downloads folder (default)", "Folder Downloads bawaan"))}</code></small>
+              </div>
+              <div class="field-row" style="gap:6px">
+                <button class="btn sm" id="btn-pick-download-dir">${tri("选择文件夹", "Choose Folder", "Pilih Folder")}</button>
+                ${st.downloadDir ? `<button class="btn sm" id="btn-reset-download-dir">${tri("恢复默认", "Reset to Default", "Kembalikan Bawaan")}</button>` : ""}
+              </div>
+            </div>
+            <div class="toggle-row">
+              <div>
                 <strong>${t("settingsPinTitle", languagePref)}</strong>
                 <small>${t("settingsPinDesc", languagePref)}</small>
               </div>
@@ -2448,7 +2458,7 @@ function renderModal(): string {
       <div class="${modalBackdropCls}" id="modal-backdrop">
         <div class="${modalBoxCls}">
           <div class="modal-head">
-            <span>下载管理 · 保存至「下载」文件夹</span>
+            <span>${tri("下载管理", "Downloads", "Unduhan")} · ${esc(snapshot.settings.downloadDir || tri("系统下载文件夹", "System Downloads folder", "Folder Downloads bawaan"))}</span>
             <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
           </div>
           <div class="modal-body">
@@ -4544,6 +4554,12 @@ function bindEvents(): void {
     void runAction(() =>
       api.updateSettings({ desktopNotifications: (e.target as HTMLInputElement).checked })
     );
+  });
+  document.getElementById("btn-pick-download-dir")?.addEventListener("click", () => {
+    void runAction(() => api.pickDownloadDir());
+  });
+  document.getElementById("btn-reset-download-dir")?.addEventListener("click", () => {
+    void runAction(() => api.resetDownloadDir());
   });
   document.getElementById("set-tray")?.addEventListener("change", (e) => {
     void runAction(() => api.updateSettings({ minimizeToTray: (e.target as HTMLInputElement).checked }));
