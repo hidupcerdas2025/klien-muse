@@ -181,6 +181,88 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         + ' shareNative=' + (typeof navigator.share === 'function')
         + ' canShareNative=' + (typeof navigator.canShare === 'function')
         + ' fullscreenEnabled=' + Boolean(document.fullscreenEnabled));
+      // Diagnosis kemampuan webview (PR selidiki-kemampuan-webview):
+      // di browser HP video bisa diputar/diunduh, di webview ini
+      // penampil tidak pernah membuat elemen video dan More/Share
+      // disabled dari situs. Catat kemampuan yang mungkin diperiksa
+      // situs, sekali per halaman frame atas, supaya log bisa
+      // dibandingkan dengan browser biasa. Tanpa data pribadi:
+      // hanya UA ringkas, merek/platform, dan hasil uji kemampuan.
+      if (window === window.top) {
+        try {
+          const ua = String(navigator.userAgent || '');
+          const v = document.createElement('video');
+          const canShareFile = (() => {
+            try {
+              return typeof navigator.canShare === 'function'
+                ? navigator.canShare({ files: [new File(['x'], 'x.mp4', { type: 'video/mp4' })] })
+                : 'tidak-ada';
+            } catch (e) { return 'error:' + (e && e.name || e); }
+          })();
+          const uad = navigator.userAgentData;
+          slog('kemampuan webview: ua=' + ua.slice(0, 180)
+            + ' | brands=' + (uad && uad.brands
+              ? uad.brands.map((b) => b.brand + '/' + b.version).join(',')
+              : 'tidak-ada')
+            + ' mobile=' + (uad ? uad.mobile : '?')
+            + ' platform=' + ((uad && uad.platform) || navigator.platform || '?')
+            + ' bahasa=' + (navigator.language || '?')
+            + ' tz=' + (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { return '?'; } })()
+            + ' sentuh=' + (navigator.maxTouchPoints || 0)
+            + ' pointerKasar=' + Boolean(window.matchMedia
+              && window.matchMedia('(pointer: coarse)').matches)
+            + ' layar=' + screen.width + 'x' + screen.height
+            + ' dpr=' + (window.devicePixelRatio || 1)
+            + ' visibilitas=' + document.visibilityState
+            + ' canPlayMp4=' + (v.canPlayType('video/mp4') || 'kosong')
+            + ' canPlayAvc=' + (v.canPlayType('video/mp4; codecs="avc1.42E01E"') || 'kosong')
+            + ' canPlayWebm=' + (v.canPlayType('video/webm') || 'kosong')
+            + ' mediaSource=' + (typeof window.MediaSource === 'function'
+              ? (window.MediaSource.isTypeSupported
+                ? window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
+                : 'ada-tanpa-uji')
+              : 'tidak-ada')
+            + ' mediaCapabilities=' + Boolean(navigator.mediaCapabilities
+              && navigator.mediaCapabilities.decodingInfo)
+            + ' eme=' + (typeof navigator.requestMediaKeySystemAccess === 'function')
+            + ' picker=' + (typeof window.showSaveFilePicker === 'function')
+            + ' share=' + (typeof navigator.share === 'function')
+            + ' canShareBerkasNative=' + canShareFile
+            + ' clipboard=' + Boolean(navigator.clipboard)
+            + ' serviceWorker=' + Boolean(navigator.serviceWorker)
+            + ' webgl=' + Boolean(document.createElement('canvas').getContext('webgl2')
+              || document.createElement('canvas').getContext('webgl')));
+          if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+            navigator.mediaCapabilities.decodingInfo({
+              type: 'file',
+              video: { contentType: 'video/mp4; codecs="avc1.42E01E"',
+                width: 720, height: 1280, bitrate: 2000000, framerate: 30 }
+            }).then((r) => slog('kemampuan decodingInfo mp4: supported='
+              + r.supported + ' smooth=' + r.smooth
+              + ' powerEfficient=' + r.powerEfficient))
+              .catch((e) => slog('kemampuan decodingInfo mp4 error: '
+                + String(e && e.message || e)));
+          }
+          if (typeof navigator.requestMediaKeySystemAccess === 'function') {
+            navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+              initDataTypes: ['cenc'],
+              videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }]
+            }]).then(() => slog('kemampuan eme widevine: bisa'))
+              .catch((e) => slog('kemampuan eme widevine: tidak '
+                + String(e && e.name || e)));
+          }
+          if (uad && uad.getHighEntropyValues) {
+            uad.getHighEntropyValues(['platformVersion', 'architecture', 'model'])
+              .then((h) => slog('kemampuan uaData tinggi: platformVersion='
+                + (h.platformVersion || '?') + ' arch=' + (h.architecture || '?')
+                + ' model=' + (h.model || 'kosong')))
+              .catch(() => {});
+          }
+        } catch (err) {
+          slog('kemampuan webview gagal dicatat: '
+            + String(err && err.message || err));
+        }
+      }
       // Diagnosis putaran keempat (log user): klik More options dan
       // Save sampai ke halaman (disabled=false), tetapi sesudahnya
       // tidak ada picker/anchor/fetch/share/on_download sama sekali.
@@ -979,6 +1061,16 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const ct = String(resp.headers.get('content-type') || '').toLowerCase();
           const len = Number(resp.headers.get('content-length') || 0);
           if (/^video\/|application\/octet-stream/.test(ct)) {
+            // Clone respons video memaksa unduhan penuh bercabang
+            // (tee) dan bisa mengganggu pemutar streaming situs;
+            // di luar jendela Save cukup catat header-nya saja,
+            // blob avatar/pratinjau tidak perlu ditampung.
+            if (!isSaveResponse) {
+              slog('respons video situs (tidak di-clone) ' + method + ' '
+                + schemeHost(url) + ' tipe=' + ct.split(';')[0]
+                + ' ukuran=' + (len || '?'));
+              return;
+            }
             const blob = await resp.clone().blob();
             registerSiteVideoBlob(blob, '', {
               label: method + ' ' + schemeHost(url),
@@ -3213,6 +3305,9 @@ pub fn timezone_override_js(tz: &str) -> String {
         };
         PatchedDTF.prototype = OrigDTF.prototype;
         PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf;
+        if (OrigDTF.supportedValuesOf) {
+          PatchedDTF.supportedValuesOf = OrigDTF.supportedValuesOf;
+        }
         Intl.DateTimeFormat = PatchedDTF;
       } catch (_) {}
     })();"####.replace("__TZ__", &tz_json)
