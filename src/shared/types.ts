@@ -332,6 +332,8 @@ export interface AppSettings {
   silentSyncIntervalMins: number;
   skillsWatchDir: string;
   downloadDir?: string;
+  driveSharedLink?: string;
+  driveInstruction?: string;
   webdav: WebDavConfig;
   autoCheckUpdates?: boolean;
   relay?: RelayConfig;

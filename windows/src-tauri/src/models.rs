@@ -639,6 +639,14 @@ pub struct AppSettings {
   /// Folder tujuan unduhan dari chat; kosong = folder Downloads bawaan.
   #[serde(default)]
   pub download_dir: String,
+  /// Link folder Drive bersama untuk hasil video; kosong = instruksi
+  /// Drive tidak ditambahkan ke prompt produksi otomatis.
+  #[serde(default = "default_drive_shared_link")]
+  pub drive_shared_link: String,
+  /// Teks instruksi hasil video ke Drive bersama; placeholder {folder}
+  /// diganti drive_shared_link saat dipakai.
+  #[serde(default = "default_drive_instruction")]
+  pub drive_instruction: String,
   #[serde(default)]
   pub webdav: WebDavConfig,
   #[serde(default = "default_true")]
@@ -659,6 +667,35 @@ fn default_warm_limit() -> i32 {
 fn default_sync_mins() -> i32 {
   15
 }
+pub fn default_drive_shared_link() -> String {
+  "https://drive.google.com/drive/folders/1-q9vJZKroDp8jXEh7N3wqasoKzLDMlGh".to_string()
+}
+pub fn default_drive_instruction() -> String {
+  r#"Hasil video jangan diandalkan dari tombol Save/unduhan chat. Sesudah video selesai dibuat:
+
+1. Upload berkas video final ke folder Drive bersama {folder}, subfolder 04-hasil.
+2. Nama berkas harus sama dengan nama item/storyboard-nya, supaya tidak tertukar. Bila nama sama sudah ada, jangan menimpa diam-diam; laporkan sebagai perlu cek.
+3. Atur tautan berkas menjadi siapa saja yang memiliki link dapat melihat. Link publik diperbolehkan untuk hasil ini.
+4. Verifikasi berkasnya benar-benar ada di 04-hasil sebelum melapor selesai.
+5. Pindahkan bahan/item yang sudah selesai ke 05-selesai dan perbarui file STATUS bersama.
+6. Laporkan ke chat ini persis dengan format ini, baris pertama wajib PROGRES:
+
+PROGRES: selesai <nama item>; hasil sudah di 04-hasil
+ITEM: <nama item persis seperti nama berkas/storyboard>
+STATUS: selesai
+LINK: <link publik berkas video di Drive>
+BERIKUTNYA: <item berikutnya atau antrean kosong>
+
+Bila upload gagal, link tidak bisa dibuat, atau berkas tidak terverifikasi di Drive, jangan menulis STATUS selesai. Tulis:
+
+PROGRES: <nama item> belum selesai; <sebab singkatnya>
+ITEM: <nama item>
+STATUS: perlu cek
+LINK: -
+BERIKUTNYA: tunggu pengecekan
+
+Jangan mengulang membuat video yang berkasnya sudah ada di 04-hasil. Cek STATUS dan isi folder dulu sebelum mulai, supaya tidak dobel."#.to_string()
+}
 
 impl Default for AppSettings {
   fn default() -> Self {
@@ -674,6 +711,8 @@ impl Default for AppSettings {
       silent_sync_interval_mins: 15,
       skills_watch_dir: String::new(),
       download_dir: String::new(),
+      drive_shared_link: default_drive_shared_link(),
+      drive_instruction: default_drive_instruction(),
       webdav: WebDavConfig::default(),
       auto_check_updates: true,
       relay: RelayConfig::default(),
