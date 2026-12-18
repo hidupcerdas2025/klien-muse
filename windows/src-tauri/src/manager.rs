@@ -1390,7 +1390,7 @@ impl AppManager {
         .iter()
         .find(|a| a.id == account_id)
         .cloned()
-        .ok_or_else(|| "账号不存在".to_string())?;
+        .ok_or_else(|| "Account not found".to_string())?;
       if let Some(entry) = st.warm_pool.get_mut(account_id) {
         let lbl = entry.webview_label.clone();
         if app.get_webview(&lbl).is_some() {
@@ -1431,11 +1431,9 @@ impl AppManager {
     };
     let _ = existing_label;
 
-    let view_n = ACCOUNT_VIEW_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let label = format!("acc-{}-{view_n}", acc.id);
     let main_win = app
       .get_window("main")
-      .ok_or_else(|| "主窗口不存在".to_string())?;
+      .ok_or_else(|| "Main window not found".to_string())?;
     let (left_w, top_inset, stage_w, stage_h) =
       Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode);
 
@@ -1478,7 +1476,7 @@ impl AppManager {
           effective_proxy = Some(parsed_px);
         }
         Err(_) => {
-          let msg = "代理地址格式无效，账号视图未打开以避免直连".to_string();
+          let msg = "Invalid proxy address; account view was not opened to avoid a direct connection".to_string();
           let mut st = self.inner.lock().await;
           st.notice = Some(msg.clone());
           drop(st);
@@ -1491,7 +1489,7 @@ impl AppManager {
       if let Some(bridge) = bridge_handle.take() {
         bridge.shutdown();
       }
-      let msg = "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连".to_string();
+      let msg = "Local proxy bridge failed to start: could not listen on a local port; account view was not opened to avoid a direct connection".to_string();
       let mut st = self.inner.lock().await;
       st.notice = Some(msg.clone());
       drop(st);
@@ -1499,159 +1497,205 @@ impl AppManager {
       return Err(msg);
     }
 
-    let initial_url = if bridge_auth.is_some() {
-      Url::parse("about:blank").unwrap()
-    } else {
-      Url::parse("https://muse.ai/").unwrap()
-    };
-    let mut builder = tauri::webview::WebviewBuilder::new(
-      label.clone(),
-      tauri::WebviewUrl::External(initial_url),
-    )
-    .data_directory(profile_dir)
-    .focused(foreground)
-    // Identitas browser desktop biasa: UA tanpa Edg/WebView2 dan
-    // brands JS selaras, dipasang paling awal sebelum skrip situs.
-    .user_agent(if acc.diagnostic_mobile_identity {
-      ACCOUNT_USER_AGENT_MOBILE
-    } else {
-      ACCOUNT_USER_AGENT
-    })
-    .initialization_script_for_all_frames(if acc.diagnostic_mobile_identity {
-      muse_scripts::MOBILE_IDENTITY_INIT_JS
-    } else {
-      muse_scripts::IDENTITY_INIT_JS
-    });
-    // Timezone akun sebelum shim Save supaya log kemampuan dan situs
-    // membaca timezone akun (mis. Asia/Tokyo), bukan sistem PC.
-    // Wajib for_all_frames seperti identitas/shim: skrip main-frame-only
-    // terbukti tidak terpasang sebelum shim membaca Intl (log kemampuan
-    // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
-    // sedangkan skrip for_all_frames terbukti jalan berurutan.
-    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      let used = normalize_timezone(Some(tz)).ok().flatten()
-        .unwrap_or_else(|| tz.trim().to_string());
-      download_log(&format!("timezone akun input={} dipakai={used} akun={}", tz.trim(), acc.id));
+    // Pembuatan webview sesudah ganti konfigurasi bisa gagal sesaat
+    // dengan error state WebView2 (mis. HRESULT 0x8007139F "group or
+    // resource is not in the correct state") karena webview lama
+    // belum selesai ditutup. Coba lagi otomatis beberapa kali dengan
+    // jeda singkat dan label unik baru tiap percobaan; jembatan proxy
+    // (beserta tokennya) tetap yang sama dan tidak ada fallback ke
+    // IP PC/rumah. Jalur klik akun manual memakai retry yang sama
+    // karena sama-sama lewat ensure_account_view ini.
+    let mut create_attempt = 0u32;
+    let (wv, label) = loop {
+      create_attempt += 1;
+      let view_n = ACCOUNT_VIEW_COUNTER.fetch_add(1, Ordering::SeqCst);
+      let label = format!("acc-{}-{view_n}", acc.id);
+      let initial_url = if bridge_auth.is_some() {
+        Url::parse("about:blank").unwrap()
+      } else {
+        Url::parse("https://muse.ai/").unwrap()
+      };
+      let mut builder = tauri::webview::WebviewBuilder::new(
+        label.clone(),
+        tauri::WebviewUrl::External(initial_url),
+      )
+      .data_directory(profile_dir.clone())
+      .focused(foreground)
+      // Identitas browser desktop biasa: UA tanpa Edg/WebView2 dan
+      // brands JS selaras, dipasang paling awal sebelum skrip situs.
+      .user_agent(if acc.diagnostic_mobile_identity {
+        ACCOUNT_USER_AGENT_MOBILE
+      } else {
+        ACCOUNT_USER_AGENT
+      })
+      .initialization_script_for_all_frames(if acc.diagnostic_mobile_identity {
+        muse_scripts::MOBILE_IDENTITY_INIT_JS
+      } else {
+        muse_scripts::IDENTITY_INIT_JS
+      });
+      // Timezone akun sebelum shim Save supaya log kemampuan dan situs
+      // membaca timezone akun (mis. Asia/Tokyo), bukan sistem PC.
+      // Wajib for_all_frames seperti identitas/shim: skrip main-frame-only
+      // terbukti tidak terpasang sebelum shim membaca Intl (log kemampuan
+      // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
+      // sedangkan skrip for_all_frames terbukti jalan berurutan.
+      if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+        let used = normalize_timezone(Some(tz)).ok().flatten()
+          .unwrap_or_else(|| tz.trim().to_string());
+        download_log(&format!("timezone akun input={} dipakai={used} akun={}", tz.trim(), acc.id));
+        builder = builder
+          .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(&used));
+      } else {
+        download_log(&format!("timezone akun input=kosong akun={}", acc.id));
+      }
+      // Diagnostik Play/Save: mode polos mematikan injeksi
+      // non-esensial (RAF/suspend/NET_HOOK/RUNTIME termasuk hook
+      // Turbopack+fetch kuota) untuk akun ini saja, menyisakan
+      // identitas+timezone+shim Save. Bila video jalan di mode ini,
+      // injeksi kita tersangka; bila tetap gagal, tersangka sisa
+      // header jaringan/identitas desktop-vs-mobile. Kuota/identitas
+      // akun tidak terbarui selama mode polos menyala.
+      download_log(&format!(
+        "mode diagnostik akun={} polos={} mobile={}",
+        acc.id, acc.diagnostic_bare_webview, acc.diagnostic_mobile_identity
+      ));
+      if !acc.diagnostic_bare_webview {
+        builder = builder
+          .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
+          .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
+          .initialization_script(muse_scripts::NET_HOOK_INIT_JS);
+      }
       builder = builder
-        .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(&used));
-    } else {
-      download_log(&format!("timezone akun input=kosong akun={}", acc.id));
-    }
-    // Diagnostik Play/Save: mode polos mematikan injeksi
-    // non-esensial (RAF/suspend/NET_HOOK/RUNTIME termasuk hook
-    // Turbopack+fetch kuota) untuk akun ini saja, menyisakan
-    // identitas+timezone+shim Save. Bila video jalan di mode ini,
-    // injeksi kita tersangka; bila tetap gagal, tersangka sisa
-    // header jaringan/identitas desktop-vs-mobile. Kuota/identitas
-    // akun tidak terbarui selama mode polos menyala.
-    download_log(&format!(
-      "mode diagnostik akun={} polos={} mobile={}",
-      acc.id, acc.diagnostic_bare_webview, acc.diagnostic_mobile_identity
-    ));
-    if !acc.diagnostic_bare_webview {
-      builder = builder
-        .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
-        .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
-        .initialization_script(muse_scripts::NET_HOOK_INIT_JS);
-    }
-    builder = builder
-      .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS);
-    if !acc.diagnostic_bare_webview {
-      builder = builder.initialization_script(muse_scripts::RUNTIME_INIT_JS);
-    }
-    if let Some(px) = &effective_proxy {
-      builder = builder.proxy_url(px.clone());
-    }
+        .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS);
+      if !acc.diagnostic_bare_webview {
+        builder = builder.initialization_script(muse_scripts::RUNTIME_INIT_JS);
+      }
+      if let Some(px) = &effective_proxy {
+        builder = builder.proxy_url(px.clone());
+      }
 
-    // Argumen browser: izinkan autoplay pratinjau video chat, dengan
-    // argumen bawaan wry + --proxy-server ditulis ulang (lihat
-    // account_browser_args) supaya proxy/jembatan tidak hilang.
-    let browser_args = account_browser_args(effective_proxy.as_ref());
-    let mgr_nav = Arc::clone(self);
-    let app_nav = app.clone();
-    builder = builder
-      .additional_browser_args(&browser_args)
-      .on_permission_request(|_wv, kind| media_permission_response(kind))
-      // Navigasi webview akun dibatasi seperti popup: https, about:blank,
-      // blob, data media, dan file media http langsung. Halaman http/
-      // file/skema lain ditolak dengan notice supaya halaman akun tidak
-      // bisa diarahkan keluar jalur aman/proxy dan user tahu sebabnya.
-      .on_navigation(move |u| {
-        let allowed = popup_url_allowed(u);
-        if allowed {
-          log_allowed_navigation(u);
-        } else {
-          notify_blocked_navigation(&mgr_nav, &app_nav, u);
-        }
-        allowed
+      // Argumen browser: izinkan autoplay pratinjau video chat, dengan
+      // argumen bawaan wry + --proxy-server ditulis ulang (lihat
+      // account_browser_args) supaya proxy/jembatan tidak hilang.
+      let browser_args = account_browser_args(effective_proxy.as_ref());
+      let mgr_nav = Arc::clone(self);
+      let app_nav = app.clone();
+      builder = builder
+        .additional_browser_args(&browser_args)
+        .on_permission_request(|_wv, kind| media_permission_response(kind))
+        // Navigasi webview akun dibatasi seperti popup: https, about:blank,
+        // blob, data media, dan file media http langsung. Halaman http/
+        // file/skema lain ditolak dengan notice supaya halaman akun tidak
+        // bisa diarahkan keluar jalur aman/proxy dan user tahu sebabnya.
+        .on_navigation(move |u| {
+          let allowed = popup_url_allowed(u);
+          if allowed {
+            log_allowed_navigation(u);
+          } else {
+            notify_blocked_navigation(&mgr_nav, &app_nav, u);
+          }
+          allowed
+        });
+
+      // Tautan connect konektor/OAuth dan target=_blank lain dari halaman
+      // akun dibuka sebagai popup bersesi akun yang sama (lihat
+      // open_account_popup); tanpa ini permintaan new-window ditolak diam-diam.
+      let app_popup = app.clone();
+      let mgr_popup = Arc::clone(self);
+      let popup_account_id = acc.id.clone();
+      let popup_registry = Arc::clone(&self.popup_registry);
+      let popup_bridge_auth = bridge_auth.clone();
+      let popup_profile_dir = popup_profile_dir.clone();
+      let popup_timezone = popup_timezone.clone();
+      let popup_effective_proxy = effective_proxy.clone();
+      builder = builder.on_new_window(move |u, f| {
+        open_account_popup(
+          Arc::clone(&mgr_popup),
+          &app_popup,
+          popup_account_id.clone(),
+          Arc::clone(&popup_registry),
+          u,
+          f,
+          popup_profile_dir.clone(),
+          popup_effective_proxy.clone(),
+          popup_bridge_auth.clone(),
+          popup_timezone.clone(),
+          popup_mobile_identity,
+        )
       });
 
-    // Tautan connect konektor/OAuth dan target=_blank lain dari halaman
-    // akun dibuka sebagai popup bersesi akun yang sama (lihat
-    // open_account_popup); tanpa ini permintaan new-window ditolak diam-diam.
-    let app_popup = app.clone();
-    let mgr_popup = Arc::clone(self);
-    let popup_account_id = acc.id.clone();
-    let popup_registry = Arc::clone(&self.popup_registry);
-    let popup_bridge_auth = bridge_auth.clone();
-    builder = builder.on_new_window(move |u, f| {
-      open_account_popup(
-        Arc::clone(&mgr_popup),
-        &app_popup,
-        popup_account_id.clone(),
-        Arc::clone(&popup_registry),
-        u,
-        f,
-        popup_profile_dir.clone(),
-        effective_proxy.clone(),
-        popup_bridge_auth.clone(),
-        popup_timezone.clone(),
-        popup_mobile_identity,
-      )
-    });
+      let mgr_dl = Arc::clone(self);
+      let app_dl = app.clone();
+      builder = builder.on_download(move |_wv, event| {
+        mgr_dl.handle_download_event(&app_dl, event)
+      });
 
-    let mgr_dl = Arc::clone(self);
-    let app_dl = app.clone();
-    builder = builder.on_download(move |_wv, event| {
-      mgr_dl.handle_download_event(&app_dl, event)
-    });
-
-    let mgr_load = Arc::clone(self);
-    let app_load = app.clone();
-    let acc_id_load = acc.id.clone();
-    builder = builder.on_page_load(move |_wv, payload| {
-      // about:blank awal akun berproxy bukan tanda siap: hanya halaman
-      // https (muse.ai) yang menandai ready + probe + sinkron plugin.
-      if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
-        && payload.url().scheme() == "https"
-      {
-        let mgr_c = Arc::clone(&mgr_load);
-        let app_c = app_load.clone();
-        let aid = acc_id_load.clone();
-        tauri::async_runtime::spawn(async move {
+      let mgr_load = Arc::clone(self);
+      let app_load = app.clone();
+      let acc_id_load = acc.id.clone();
+      builder = builder.on_page_load(move |_wv, payload| {
+        // about:blank awal akun berproxy bukan tanda siap: hanya halaman
+        // https (muse.ai) yang menandai ready + probe + sinkron plugin.
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+          && payload.url().scheme() == "https"
+        {
+          let mgr_c = Arc::clone(&mgr_load);
+          let app_c = app_load.clone();
+          let aid = acc_id_load.clone();
+          tauri::async_runtime::spawn(async move {
+            {
+              let mut st = mgr_c.inner.lock().await;
+              if let Some(e) = st.warm_pool.get_mut(&aid) {
+                e.ready = true;
+              }
+            }
+            mgr_c.sync_plugins_to_account(&app_c, &aid).await;
+            mgr_c.probe_account_view(&app_c, &aid).await;
+          });
+        }
+      });
+      match main_win.add_child(
+        builder,
+        LogicalPosition::new(left_w, top_inset),
+        LogicalSize::new(stage_w, stage_h),
+      ) {
+        Ok(wv) => break (wv, label),
+        Err(e) => {
+          let err_text = e.to_string();
+          let retryable = err_text.contains("0x8007139F")
+            || err_text.contains("not in the correct state")
+            || err_text.contains("failed to create webview");
+          // Bersihkan sisa percobaan gagal: webview setengah jadi
+          // berlabel ini ditutup, entri warm_pool berlabel sama
+          // dibuang; jembatan proxy dipertahankan untuk percobaan
+          // berikutnya dan hanya dimatikan bila akhirnya menyerah.
+          if let Some(stale) = app.get_webview(&label) {
+            let _ = stale.close();
+          }
           {
-            let mut st = mgr_c.inner.lock().await;
-            if let Some(e) = st.warm_pool.get_mut(&aid) {
-              e.ready = true;
+            let mut st = self.inner.lock().await;
+            let stale_entry = st
+              .warm_pool
+              .get(&acc.id)
+              .map(|entry| entry.webview_label == label)
+              .unwrap_or(false);
+            if stale_entry {
+              st.warm_pool.remove(&acc.id);
             }
           }
-          mgr_c.sync_plugins_to_account(&app_c, &aid).await;
-          mgr_c.probe_account_view(&app_c, &aid).await;
-        });
-      }
-    });
-
-    let wv = match main_win.add_child(
-      builder,
-      LogicalPosition::new(left_w, top_inset),
-      LogicalSize::new(stage_w, stage_h),
-    ) {
-      Ok(wv) => wv,
-      Err(e) => {
-        if let Some(bridge) = bridge_handle.take() {
-          bridge.shutdown();
+          download_log(&format!(
+            "pembuatan webview akun {} percobaan {create_attempt} gagal: {err_text}",
+            acc.id
+          ));
+          if retryable && create_attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(350 * u64::from(create_attempt))).await;
+            continue;
+          }
+          if let Some(bridge) = bridge_handle.take() {
+            bridge.shutdown();
+          }
+          return Err(format!("Failed to create account view: {e}"));
         }
-        return Err(format!("创建账号视图失败：{e}"));
       }
     };
 
@@ -1686,7 +1730,7 @@ impl AppManager {
         if let Some(bridge) = bridge_handle.take() {
           bridge.shutdown();
         }
-        let msg = "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连".to_string();
+        let msg = "Local proxy bridge failed to start: could not listen on a local port; account view was not opened to avoid a direct connection".to_string();
         let mut st = self.inner.lock().await;
         st.notice = Some(msg.clone());
         drop(st);
@@ -2570,7 +2614,7 @@ impl AppManager {
         if let Err(e) = self.ensure_account_view(app, &id, true).await {
           let mut st = self.inner.lock().await;
           st.notice = Some(format!(
-            "Akun gagal dibuka: {e}. Klik akunnya lagi untuk mencoba membuka."
+            "Failed to open account: {e}. Click the account again to retry; if it keeps failing, quit fully from the system tray and reopen the app."
           ));
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -2662,7 +2706,7 @@ impl AppManager {
           if let Err(e) = self.ensure_account_view(app, &id, is_fg).await {
             let mut st = self.inner.lock().await;
             st.notice = Some(format!(
-              "Konfigurasi tersimpan, tetapi akun gagal dibuka ulang: {e}. Klik akunnya lagi untuk mencoba membuka."
+              "Configuration saved, but the account failed to reopen: {e}. Click the account again to retry; if it keeps failing, quit fully from the system tray and reopen the app."
             ));
           }
           if !imported_cookies.is_empty() {
