@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager};
@@ -85,6 +86,83 @@ struct InnerState {
   downloads: Vec<DownloadItemRecord>,
   pending_dl_by_url: HashMap<String, VecDeque<(String, PathBuf)>>,
   relay_state: RelayState,
+}
+
+static POPUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// URL yang boleh dibuka jendela popup akun: HTTPS saja, plus about:blank
+/// (alur OAuth sering membuka about:blank dulu lalu mengarahkannya).
+/// Skema lain (file:, javascript:, data:, aplikasi eksternal) ditolak.
+fn popup_url_allowed(url: &Url) -> bool {
+  url.scheme() == "https" || url.as_str() == "about:blank"
+}
+
+/// Buka permintaan new-window dari webview akun sebagai jendela popup Tauri
+/// yang membawa sesi akun yang sama: data directory (cookie/storage),
+/// proxy efektif (termasuk jembatan lokal), dan timezone akun itu.
+/// Tanpa handler ini, wry/WebView2 menolak semua window.open/target=_blank
+/// secara bawaan, sehingga tautan connect konektor (mis. Google Drive)
+/// tidak pernah terbuka. Popup tidak mendapat capability IPC apa pun
+/// (capability hanya untuk webview "manager"), dan navigasinya dibatasi
+/// HTTPS/about:blank. window.close() dari halaman connect menutup popup
+/// ini dan mengembalikan fokus ke webview akun seperti di browser biasa.
+fn open_account_popup(
+  app: &AppHandle,
+  url: Url,
+  features: tauri::webview::NewWindowFeatures,
+  profile_dir: PathBuf,
+  proxy_url: Option<Url>,
+  timezone: Option<String>,
+) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+  if !popup_url_allowed(&url) {
+    return tauri::webview::NewWindowResponse::Deny;
+  }
+  let n = POPUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+  let label = format!("acc-popup-{n}");
+  let mut builder = tauri::WebviewWindowBuilder::new(
+    app,
+    label,
+    tauri::WebviewUrl::External(url),
+  )
+  .title("Muse Switcher")
+  .inner_size(980.0, 760.0)
+  .min_inner_size(480.0, 420.0)
+  .data_directory(profile_dir.clone())
+  // window_features membawa environment WebView2 opener; di Windows
+  // popup wajib memakai environment yang sama dengan webview akun agar
+  // sesi/cookie dan proxy-nya sama persis.
+  .window_features(features)
+  .on_navigation(|u| popup_url_allowed(u))
+  .on_document_title_changed(|window, title| {
+    if !title.trim().is_empty() {
+      let _ = window.set_title(&title);
+    }
+  });
+  if let Some(px) = &proxy_url {
+    builder = builder.proxy_url(px.clone());
+  }
+  if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
+    builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+  }
+  // Popup di dalam popup (mis. langkah OAuth berikutnya) diperlakukan sama.
+  let app_nested = app.clone();
+  let profile_nested = profile_dir;
+  let proxy_nested = proxy_url;
+  let tz_nested = timezone;
+  builder = builder.on_new_window(move |u, f| {
+    open_account_popup(
+      &app_nested,
+      u,
+      f,
+      profile_nested.clone(),
+      proxy_nested.clone(),
+      tz_nested.clone(),
+    )
+  });
+  match builder.build() {
+    Ok(window) => tauri::webview::NewWindowResponse::Create { window },
+    Err(_) => tauri::webview::NewWindowResponse::Deny,
+  }
 }
 
 pub struct AppManager {
@@ -574,6 +652,8 @@ impl AppManager {
       Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode);
 
     let url = Url::parse("https://muse.ai/").unwrap();
+    let popup_profile_dir = profile_dir.clone();
+    let popup_timezone = acc.timezone.clone();
     let mut builder = tauri::webview::WebviewBuilder::new(
       label.clone(),
       tauri::WebviewUrl::External(url),
@@ -594,6 +674,7 @@ impl AppManager {
     // Bila jembatan gagal dimulai, pembuatan webview dibatalkan dengan
     // notice yang jelas — akun berproxy tidak boleh jatuh ke IP rumah.
     let mut bridge_handle: Option<BridgeHandle> = None;
+    let mut effective_proxy: Option<Url> = None;
     if let Some(px) = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
       match Url::parse(px) {
         Ok(parsed_px) if needs_bridge(&parsed_px) => match start_bridge(&parsed_px).await {
@@ -609,6 +690,7 @@ impl AppManager {
           }
         },
         Ok(parsed_px) => {
+          effective_proxy = Some(parsed_px.clone());
           builder = builder.proxy_url(parsed_px);
         }
         Err(_) => {
@@ -623,9 +705,25 @@ impl AppManager {
     }
     if let Some(handle) = &bridge_handle {
       if let Ok(local_px) = Url::parse(&format!("http://127.0.0.1:{}", handle.port)) {
+        effective_proxy = Some(local_px.clone());
         builder = builder.proxy_url(local_px);
       }
     }
+
+    // Tautan connect konektor/OAuth dan target=_blank lain dari halaman
+    // akun dibuka sebagai popup bersesi akun yang sama (lihat
+    // open_account_popup); tanpa ini permintaan new-window ditolak diam-diam.
+    let app_popup = app.clone();
+    builder = builder.on_new_window(move |u, f| {
+      open_account_popup(
+        &app_popup,
+        u,
+        f,
+        popup_profile_dir.clone(),
+        effective_proxy.clone(),
+        popup_timezone.clone(),
+      )
+    });
 
     let mgr_dl = Arc::clone(self);
     let app_dl = app.clone();
