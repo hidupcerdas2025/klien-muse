@@ -202,6 +202,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       let candidateMediaAt = 0;
       let candidateUncertain = false;
       let candidateExpectVideo = false;
+      let candidateSourceLabel = '';
       let candidateThumbEl = null;
       let candidateBlob = null;
       let candidateBlobAt = 0;
@@ -424,6 +425,33 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         // boleh menang atas sumber video aslinya.
         const contextAncestors = ancestors.slice(0, 7)
           .filter((a) => a && a.tagName !== 'BODY' && a.tagName !== 'HTML');
+        // Save dari menu portal: leluhur klik adalah menu, bukan wadah
+        // pesan, sehingga konteks video hilang (log 10:43 UTC:
+        // More konteksVideo=true, Save konteksVideo=false lalu jpg
+        // terunduh). Tambahkan leluhur media non-avatar terdekat dari
+        // titik klik agar konteks dideteksi dari wadah pesan/media itu,
+        // bukan dari portal menu. Ini juga menolong Save tanpa More
+        // sebelumnya yang tercatat.
+        try {
+          const nearMedia = Array.from(document.querySelectorAll('video, img'))
+            .filter((m) => !isHatchAvatarMedia(m))
+            .map((m) => {
+              const r = m.getBoundingClientRect();
+              const dx = px < 0 ? 9999 : Math.max(r.left - px, 0, px - r.right);
+              const dy = py < 0 ? 9999 : Math.max(r.top - py, 0, py - r.bottom);
+              return { m, r, dist: Math.hypot(dx, dy) };
+            })
+            .filter((x) => x.r.width >= 40 && x.r.height >= 40 && x.dist <= 480)
+            .sort((a, b) => a.dist - b.dist)[0];
+          if (nearMedia) {
+            let n = nearMedia.m;
+            for (let i = 0; n && i < 7; i++) {
+              if (n.tagName !== 'BODY' && n.tagName !== 'HTML'
+                && !contextAncestors.includes(n)) contextAncestors.push(n);
+              n = n.parentElement;
+            }
+          }
+        } catch (_) {}
         let contextVideo = false;
         const relatedVideoSrcs = [];
         contextAncestors.forEach((anc) => {
@@ -646,6 +674,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           candidateMediaAt = Date.now();
           candidateUncertain = true;
         }
+        candidateSourceLabel = label;
         return confident;
       };
 
@@ -728,8 +757,32 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             + String(err && err.message || err));
           return '';
         }
+        let playClicked = false;
         for (let i = 0; i < 24; i++) {
           await sleepMs(250);
+          // Penampil bisa berhenti di poster img + tombol play; elemen
+          // video non-avatar baru dibuat sesudah play diklik. Klik
+          // sekali tombol play/putar di dialog/penampil (bukan tombol
+          // chat biasa) supaya sumber video muncul untuk Save dan
+          // jalur play yang sama terbukti di log.
+          if (!playClicked && i >= 2) {
+            try {
+              const playBtn = Array.from(document.querySelectorAll(
+                '[role="dialog"] button, [aria-modal="true"] button, button'))
+                .find((b) => {
+                  const bl = String(b.getAttribute('aria-label') || b.textContent || '');
+                  const br = b.getBoundingClientRect();
+                  return /\b(play|putar)\b/i.test(bl) && br.width > 0 && br.height > 0
+                    && (b.closest('[role="dialog"], [aria-modal="true"]')
+                      || br.width >= 40);
+                });
+              if (playBtn) {
+                playClicked = true;
+                slog('watchdog penampil: klik tombol play penampil');
+                playBtn.click();
+              }
+            } catch (_) {}
+          }
           const src = viewerVideoSrc(beforeSrcs);
           if (src) {
             slog('watchdog penampil: sumber video ditemukan ' + schemeHost(src));
@@ -764,10 +817,23 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             // portal yang jauh dari media pesan); Save tanpa More yang
             // baru memilih kandidat dari titik klik Save itu sendiri.
             const isSaveLabel = /^save$|download|simpan|unduh/i.test(label);
-            if (isSaveLabel && candidateMediaUrl && !candidateUncertain
-              && Date.now() - candidateMediaAt < 60000) {
-              slog('kandidat media memakai pilihan klik More sebelumnya: '
-                + candidateMediaKind + ' ' + schemeHost(candidateMediaUrl));
+            // Konteks/kandidat klik More dipertahankan utuh untuk Save
+            // berikutnya, TERMASUK keadaan yakin=false/kandidat kosong
+            // dengan konteksVideo=true (log 10:43 UTC). Syarat lama
+            // (candidateMediaUrl && !candidateUncertain) membuang
+            // keadaan itu, Save menghitung ulang dari portal menu,
+            // konteksVideo berubah true->false, watchdog mengunduh
+            // img poster dan penampil tidak pernah dibuka.
+            const keepMoreState = isSaveLabel
+              && /more options/i.test(candidateSourceLabel)
+              && candidateMediaAt > 0
+              && Date.now() - candidateMediaAt < 60000;
+            if (keepMoreState) {
+              slog('kandidat media memakai konteks klik More sebelumnya: '
+                + 'konteksVideo=' + candidateExpectVideo
+                + ' yakin=' + !candidateUncertain
+                + ' jenis=' + (candidateMediaKind || 'tidak-ada')
+                + ' ' + (candidateMediaUrl ? schemeHost(candidateMediaUrl) : 'tanpa-url'));
             } else {
               pickCandidateMedia(el, ev, label);
             }
@@ -847,6 +913,31 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           }
         } catch (_) {}
       }, true);
+      // Diagnosis play terpisah dari Save: catat peristiwa elemen
+      // video NON-avatar (play/playing/pause/error/stalled/waiting/
+      // canplay) + readyState/networkState/kode error, hanya
+      // skema+host sumber. Dari log berikutnya terbukti apakah
+      // penampil membuat elemen video dan apakah play jalan,
+      // tertahan jaringan/proxy, atau error codec/sumber.
+      try {
+        ['play', 'playing', 'pause', 'canplay', 'waiting', 'stalled', 'error']
+          .forEach((type) => {
+            document.addEventListener(type, (ev) => {
+              try {
+                const v = ev.target;
+                if (!v || v.tagName !== 'VIDEO' || isHatchAvatarMedia(v)) return;
+                const srcs = videoSourcesOf(v);
+                slog('peristiwa video ' + type
+                  + ' readyState=' + v.readyState
+                  + ' networkState=' + v.networkState
+                  + ' paused=' + v.paused
+                  + ' durasi=' + (isFinite(v.duration) ? Math.round(v.duration) : '?')
+                  + ' error=' + (v.error ? v.error.code : 'tidak-ada')
+                  + ' sumber=' + (srcs.length ? schemeHost(srcs[0]) : 'tidak-ada'));
+              } catch (_) {}
+            }, true);
+          });
+      } catch (_) {}
       // Instrumentasi jalur Save yang lolos dari shim: fetch/XHR/
       // createObjectURL/error hanya dicatat dalam jendela sesudah klik
       // Save (skema+host saja, tanpa path/query bertoken).
