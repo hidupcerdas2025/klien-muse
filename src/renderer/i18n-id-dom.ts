@@ -500,6 +500,9 @@ const EN_TO_ID: Record<string, string> = {
   "Scanning warm accounts for scheduled tasks…": "Memindai akun siaga untuk tugas terjadwal…",
   // Rust backend notices / errors / relay diagnostics
   "Created an isolated Muse account container": "Kontainer akun Muse terisolasi dibuat",
+  "Local proxy bridge failed to start: unsupported proxy configuration": "Jembatan proxy lokal gagal dimulai: konfigurasi proxy tidak didukung",
+  "Local proxy bridge failed to start: could not listen on a local port; account view was not opened to avoid a direct connection": "Jembatan proxy lokal gagal dimulai: tidak bisa membuka port lokal; tampilan akun tidak dibuka agar tidak konek langsung",
+  "Invalid proxy address; account view was not opened to avoid a direct connection": "Alamat proxy tidak valid; tampilan akun tidak dibuka agar tidak konek langsung",
   "Account settings saved": "Pengaturan akun tersimpan",
   "Cleared this account's session — please sign in again": "Sesi akun ini dibersihkan — silakan login lagi",
   "Switched to the account with the most quota": "Beralih ke akun dengan kuota terbanyak",

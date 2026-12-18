@@ -3,6 +3,7 @@ mod group_engine;
 mod manager;
 mod models;
 mod muse_scripts;
+mod proxy_bridge;
 mod relay;
 
 use manager::AppManager;

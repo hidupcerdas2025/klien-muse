@@ -521,6 +521,9 @@ const EXACT_PHRASES: Record<string, string> = {
   "释放后台容器内存": "Free Background WebView Memory",
   // Rust backend notices / errors / relay diagnostics
   "已创建独立隔离 Muse 账号容器": "Created an isolated Muse account container",
+  "本地代理桥启动失败：代理配置不受支持": "Local proxy bridge failed to start: unsupported proxy configuration",
+  "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连": "Local proxy bridge failed to start: could not listen on a local port; account view was not opened to avoid a direct connection",
+  "代理地址格式无效，账号视图未打开以避免直连": "Invalid proxy address; account view was not opened to avoid a direct connection",
   "已保存账号配置": "Account settings saved",
   "已清理该账号会话，请重新登录": "Cleared this account's session — please sign in again",
   "已自动切换到额度最充裕的账号": "Switched to the account with the most quota",

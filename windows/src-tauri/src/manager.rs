@@ -21,6 +21,7 @@ use crate::models::{
   WebDavConfig,
 };
 use crate::muse_scripts;
+use crate::proxy_bridge::{needs_bridge, start_bridge, BridgeHandle};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -65,6 +66,7 @@ struct InnerState {
   notice: Option<String>,
   update_state: UpdateState,
   warm_pool: HashMap<String, WarmEntry>,
+  proxy_bridges: HashMap<String, BridgeHandle>,
   account_errors: HashMap<String, String>,
   account_bot_states: HashMap<String, String>,
   syncing_account_ids: HashSet<String>,
@@ -120,6 +122,7 @@ impl AppManager {
         notice: None,
         update_state: UpdateState::initial(app_version),
         warm_pool: HashMap::new(),
+        proxy_bridges: HashMap::new(),
         account_errors: HashMap::new(),
         account_bot_states: HashMap::new(),
         syncing_account_ids: HashSet::new(),
@@ -447,11 +450,7 @@ impl AppManager {
       .collect();
     let count = to_evict.len();
     for id in to_evict {
-      if let Some(rem) = st.warm_pool.remove(&id) {
-        if let Some(wv) = app.get_webview(&rem.webview_label) {
-          let _ = wv.close();
-        }
-      }
+      Self::close_account_view_locked(app, st, &id);
     }
     count
   }
@@ -499,11 +498,21 @@ impl AppManager {
         })
         .min_by_key(|id| st.warm_pool.get(id).map(|e| e.last_used_ms).unwrap_or(0));
       let Some(vid) = victim else { break };
-      if let Some(removed) = st.warm_pool.remove(&vid) {
-        if let Some(wv) = app.get_webview(&removed.webview_label) {
-          let _ = wv.close();
-        }
+      Self::close_account_view_locked(app, st, &vid);
+    }
+  }
+
+  // Tutup webview akun (bila ada) dan matikan jembatan proxy-nya.
+  // Semua jalur yang mengeluarkan akun dari warm_pool wajib lewat sini
+  // supaya listener loopback tidak bocor.
+  fn close_account_view_locked(app: &AppHandle, st: &mut InnerState, account_id: &str) {
+    if let Some(rem) = st.warm_pool.remove(account_id) {
+      if let Some(wv) = app.get_webview(&rem.webview_label) {
+        let _ = wv.close();
       }
+    }
+    if let Some(bridge) = st.proxy_bridges.remove(account_id) {
+      bridge.shutdown();
     }
   }
 
@@ -544,11 +553,7 @@ impl AppManager {
           .min_by_key(|(_, e)| e.last_used_ms)
           .map(|(k, _)| k.clone());
         let Some(vid) = victim else { break };
-        if let Some(rem) = st.warm_pool.remove(&vid) {
-          if let Some(wv) = app.get_webview(&rem.webview_label) {
-            let _ = wv.close();
-          }
-        }
+        Self::close_account_view_locked(app, &mut st, &vid);
       }
       let prof = st.user_data_dir.join("profiles").join(&acc.id);
       let _ = fs::create_dir_all(&prof);
@@ -578,9 +583,42 @@ impl AppManager {
     if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
       builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
     }
+    // Proxy berusername/password (socks5/socks5h/http) tidak diteruskan
+    // autentikasinya oleh WebView2, jadi akun diarahkan ke jembatan proxy
+    // lokal 127.0.0.1 yang meneruskan dengan autentikasi yang benar.
+    // Bila jembatan gagal dimulai, pembuatan webview dibatalkan dengan
+    // notice yang jelas — akun berproxy tidak boleh jatuh ke IP rumah.
+    let mut bridge_handle: Option<BridgeHandle> = None;
     if let Some(px) = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
-      if let Ok(parsed_px) = Url::parse(px) {
-        builder = builder.proxy_url(parsed_px);
+      match Url::parse(px) {
+        Ok(parsed_px) if needs_bridge(&parsed_px) => match start_bridge(&parsed_px).await {
+          Ok(handle) => {
+            bridge_handle = Some(handle);
+          }
+          Err(msg) => {
+            let mut st = self.inner.lock().await;
+            st.notice = Some(msg.clone());
+            drop(st);
+            self.emit_snapshot(app).await;
+            return Err(msg);
+          }
+        },
+        Ok(parsed_px) => {
+          builder = builder.proxy_url(parsed_px);
+        }
+        Err(_) => {
+          let msg = "代理地址格式无效，账号视图未打开以避免直连".to_string();
+          let mut st = self.inner.lock().await;
+          st.notice = Some(msg.clone());
+          drop(st);
+          self.emit_snapshot(app).await;
+          return Err(msg);
+        }
+      }
+    }
+    if let Some(handle) = &bridge_handle {
+      if let Ok(local_px) = Url::parse(&format!("http://127.0.0.1:{}", handle.port)) {
+        builder = builder.proxy_url(local_px);
       }
     }
 
@@ -611,13 +649,19 @@ impl AppManager {
       }
     });
 
-    let wv = main_win
-      .add_child(
-        builder,
-        LogicalPosition::new(left_w, top_inset),
-        LogicalSize::new(stage_w, stage_h),
-      )
-      .map_err(|e| format!("创建账号视图失败：{e}"))?;
+    let wv = match main_win.add_child(
+      builder,
+      LogicalPosition::new(left_w, top_inset),
+      LogicalSize::new(stage_w, stage_h),
+    ) {
+      Ok(wv) => wv,
+      Err(e) => {
+        if let Some(bridge) = bridge_handle.take() {
+          bridge.shutdown();
+        }
+        return Err(format!("创建账号视图失败：{e}"));
+      }
+    };
 
     if !foreground {
       let _ = wv.hide();
@@ -625,6 +669,22 @@ impl AppManager {
 
     {
       let mut st = self.inner.lock().await;
+      if let Some(existing) = st.warm_pool.get(&acc.id) {
+        // ensure_account_view lain menang balapan: tutup webview dan
+        // jembatan yang baru dibuat ini, pakai yang sudah ada.
+        let lbl = existing.webview_label.clone();
+        drop(st);
+        if let Some(bridge) = bridge_handle.take() {
+          bridge.shutdown();
+        }
+        let _ = wv.close();
+        return Ok(lbl);
+      }
+      if let Some(handle) = bridge_handle.take() {
+        if let Some(old) = st.proxy_bridges.insert(acc.id.clone(), handle) {
+          old.shutdown();
+        }
+      }
       st.warm_pool.insert(
         acc.id.clone(),
         WarmEntry {
@@ -1414,11 +1474,7 @@ impl AppManager {
             imported_cookies = parsed;
           }
           if needs_recreate {
-            if let Some(rem) = st.warm_pool.remove(&id) {
-              if let Some(wv) = app.get_webview(&rem.webview_label) {
-                let _ = wv.close();
-              }
-            }
+            Self::close_account_view_locked(app, &mut st, &id);
           }
           st.notice = Some("已保存账号配置".into());
         }
@@ -1447,11 +1503,7 @@ impl AppManager {
         let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
         let prof_dir = {
           let mut st = self.inner.lock().await;
-          if let Some(rem) = st.warm_pool.remove(&id) {
-            if let Some(wv) = app.get_webview(&rem.webview_label) {
-              let _ = wv.close();
-            }
-          }
+          Self::close_account_view_locked(app, &mut st, &id);
           st.store.accounts.retain(|a| a.id != id);
           for g in &mut st.store.group_chats {
             g.members.retain(|m| !(m.kind == "muse" && m.id == id));
@@ -1502,11 +1554,7 @@ impl AppManager {
         let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
         let prof_dir = {
           let mut st = self.inner.lock().await;
-          if let Some(rem) = st.warm_pool.remove(&id) {
-            if let Some(wv) = app.get_webview(&rem.webview_label) {
-              let _ = wv.close();
-            }
-          }
+          Self::close_account_view_locked(app, &mut st, &id);
           if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
             a.email = None;
             a.email_locked = false;
