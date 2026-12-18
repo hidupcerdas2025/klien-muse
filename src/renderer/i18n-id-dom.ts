@@ -109,6 +109,8 @@ const EN_TO_ID: Record<string, string> = {
   "Mobile Relay · Muse Relay": "Mobile Relay · Muse Relay",
   "Recheck": "Periksa Ulang",
   "Add Member": "Tambah Anggota",
+  "Members": "Anggota",
+  "Deleted Muse Account": "Akun Muse Terhapus",
   "Updating": "Memperbarui",
   "Quick prompt deleted": "Prompt cepat dihapus",
   "Opened Meta Account Center (email will sync automatically)": "Pusat Akun Meta dibuka (email akan tersinkron otomatis)",
@@ -308,6 +310,7 @@ const EN_TO_ID: Record<string, string> = {
   "Local CLI Tool": "Tool CLI Lokal",
   "Member Name": "Nama Anggota",
   "CLI Command": "Perintah CLI",
+  "Arguments (space-separated, {prompt} supported)": "Argumen (pisah spasi, bisa pakai {prompt})",
   "Working Directory (optional)": "Folder Kerja (opsional)",
   "Shared Background Context (synced to all members)": "Konteks Latar Bersama (tersinkron ke semua anggota)",
   "Attach from Global Skill Library:": "Lampirkan dari Pustaka Skill Global:",
@@ -617,6 +620,14 @@ const EN_TO_ID: Record<string, string> = {
 
 // Dynamic strings produced by the English regex pass.
 const EN_REGEX_RULES: Array<[RegExp, string]> = [
+  [/^(\d+) messages · (\d+) skills enabled$/, "$1 pesan · $2 skill aktif"],
+  [/^(\d+) skills enabled$/, "$1 skill aktif"],
+  [/^(\d+) members$/, "$1 anggota"],
+  [/^(\d+) groups · (\d+) external members$/, "$1 grup · $2 anggota eksternal"],
+  [/^Auto-route: (.+)$/, "Rute otomatis: $1"],
+  [/^Knowledge & Skills \((\d+)\)$/, "Pengetahuan & Skill ($1)"],
+  [/^Group Skills \((\d+)\)$/, "Skill Grup ($1)"],
+  [/^(\d+) hops$/, "$1 lompatan"],
   [/^(\d+)d left$/, "Sisa $1 hari"],
   [/^(\d+)h left$/, "Sisa $1 jam"],
   [/^(\d+)d$/, "$1 hari"],
