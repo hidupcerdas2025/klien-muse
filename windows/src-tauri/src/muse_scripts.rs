@@ -318,6 +318,61 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         return out.filter(Boolean);
       };
       const looksLikeVideoUrl = (u) => /\.(mp4|webm|mov|m4v|mpg|mpeg)(\?|#|$)/i.test(String(u || ''));
+
+      // Diagnosis putaran kelima (log user 09:00/09:17 UTC): video
+      // chat di DOM hanya berupa img blob thumbnail/poster, tidak ada
+      // <video>/sumber video di wadah pesan, konteksVideo=false,
+      // sehingga watchdog menyimpan jpg. Sumber video sebenarnya
+      // dicari dari sinyal lain: atribut data-* kandidat/leluhur,
+      // lencana durasi, ikon play, elemen video tersembunyi di
+      // seluruh dokumen, dan performance resource bertipe video.
+      // Log hanya nama atribut + nilai aman (ID dipotong, URL hanya
+      // skema+host+ekstensi) — tanpa URL bertoken/kredensial/isi.
+      const safeAttrValue = (v) => {
+        const t = String(v || '').trim();
+        if (!t) return '';
+        if (/^(https?|blob|data):/i.test(t)) {
+          const ext = (/\.([a-z0-9]{2,5})(\?|#|$)/i.exec(t) || [])[1] || '';
+          return schemeHost(t) + (ext ? '/.' + ext.toLowerCase() : '');
+        }
+        if (t.length > 48 || /^[A-Za-z0-9_\-]{32,}$/.test(t)) {
+          return t.slice(0, 12) + '...(panjang ' + t.length + ')';
+        }
+        return t.replace(/\s+/g, ' ').slice(0, 48);
+      };
+      const describeElAttrs = (el) => {
+        if (!el || !el.attributes) return '';
+        const out = [];
+        for (const a of Array.from(el.attributes)) {
+          if (a.name.startsWith('data-') || a.name === 'aria-label'
+            || a.name === 'role' || a.name === 'title') {
+            out.push(a.name + '=' + safeAttrValue(a.value));
+          }
+        }
+        const cls = String(el.className && el.className.baseVal !== undefined
+          ? el.className.baseVal : el.className || '');
+        const interesting = cls.split(/\s+/)
+          .filter((c) => /video|media|attach|thumb|poster|play/i.test(c));
+        if (interesting.length) out.push('class~' + interesting.join(',').slice(0, 80));
+        return out.join(' ');
+      };
+      const performanceVideoResources = () => {
+        const out = [];
+        try {
+          const entries = performance.getEntriesByType
+            ? performance.getEntriesByType('resource') : [];
+          entries.forEach((e) => {
+            const name = String(e.name || '');
+            const isVideo = looksLikeVideoUrl(name)
+              || e.initiatorType === 'video' || e.initiatorType === 'media';
+            if (!isVideo) return;
+            out.push({ url: name,
+              size: Math.round(e.transferSize || e.encodedBodySize || 0),
+              ageMs: Math.round(performance.now() - (e.startTime || 0)) });
+          });
+        } catch (_) {}
+        return out;
+      };
       const pickCandidateMedia = (clickEl, ev, label) => {
         const px = ev && typeof ev.clientX === 'number' ? ev.clientX : -1;
         const py = ev && typeof ev.clientY === 'number' ? ev.clientY : -1;
@@ -363,7 +418,64 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (/\b(play|putar)\b/i.test(bl)) contextVideo = true;
           });
         });
+        // Sinyal konteks video tambahan: thumbnail video sering tidak
+        // punya <video> di wadahnya, tetapi punya lencana durasi
+        // (0:15), ikon/tombol play, atau penanda video pada
+        // class/data-*/aria leluhurnya. URL video pada data-* mana
+        // pun di wadah pesan juga diambil sebagai sumber terkait.
+        contextAncestors.forEach((anc) => {
+          if (!anc.querySelectorAll) return;
+          try {
+            const ar = anc.getBoundingClientRect();
+            if (vh > 0 && ar.height > vh * 1.2) return;
+          } catch (_) {}
+          const scan = [anc, ...anc.querySelectorAll('[data-video-src], [data-video-url], [data-src], [data-url], [aria-label], svg')];
+          scan.slice(0, 60).forEach((el) => {
+            const marker = String(el.getAttribute && (el.getAttribute('aria-label') || ''))
+              + ' ' + String(el.className && el.className.baseVal !== undefined
+                ? el.className.baseVal : el.className || '');
+            if (/\b(video|play|putar)\b/i.test(marker)) contextVideo = true;
+            if (el.attributes) {
+              for (const a of Array.from(el.attributes)) {
+                if (!a.name.startsWith('data-')) continue;
+                if (looksLikeVideoUrl(a.value)) {
+                  contextVideo = true;
+                  if (!relatedVideoSrcs.includes(a.value)) relatedVideoSrcs.push(a.value);
+                } else if (/video/i.test(a.name + '=' + a.value)) contextVideo = true;
+              }
+            }
+          });
+          const text = String(anc.textContent || '');
+          if (/(^|\s)\d{1,2}:\d{2}(?!\s*(AM|PM))(\s|$)/.test(text)
+            && anc.querySelector('img')) contextVideo = true;
+        });
+        // Sumber video dari performance resource: berkas video yang
+        // sudah dimuat halaman (mis. untuk thumbnail/pratinjau) walau
+        // elemennya tidak ada di wadah pesan. URL penuh hanya dipakai
+        // di memori untuk fetch di webview akun ini; log hanya
+        // skema+host+ekstensi+ukuran+umur.
+        const perfVideos = performanceVideoResources();
+        if (perfVideos.length) {
+          slog('performance resource video: ' + perfVideos.slice(-5).map((r) => {
+            const ext = (/\.([a-z0-9]{2,5})(\?|#|$)/i.exec(r.url) || [])[1] || '?';
+            return schemeHost(r.url) + '/.' + ext.toLowerCase()
+              + ' ukuran=' + r.size + ' umurMs=' + r.ageMs;
+          }).join(' | '));
+        }
+        if (contextVideo && !relatedVideoSrcs.length && perfVideos.length) {
+          const recent = perfVideos.filter((r) => r.ageMs < 30 * 60 * 1000)
+            .sort((a, b) => b.size - a.size)[0];
+          if (recent) relatedVideoSrcs.push(recent.url);
+        }
         const allVideos = Array.from(document.querySelectorAll('video'));
+        if (allVideos.length) {
+          slog('elemen video dokumen: ' + allVideos.slice(0, 6).map((v) => {
+            const vr = v.getBoundingClientRect();
+            const vs = videoSourcesOf(v);
+            return Math.round(vr.width) + 'x' + Math.round(vr.height)
+              + ' sumber=' + (vs.length ? schemeHost(vs[0]) : 'tidak-ada');
+          }).join(' | '));
+        }
         const srcCount = {};
         const els = Array.from(document.querySelectorAll('video, img'));
         els.forEach((m) => {
@@ -461,6 +573,14 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         slog('kandidat media (' + label + ') yakin=' + confident
           + ' konteksVideo=' + contextVideo + ' sumberVideoTerkait=' + relatedVideoSrcs.length
           + ': ' + (desc || 'tidak ada'));
+        // Atribut kandidat teratas + leluhur klik: petunjuk ID
+        // lampiran/tipe media untuk putaran diagnosis berikutnya.
+        try {
+          const topEl = top && els.find((m) => (m.currentSrc || m.src || '') === top.src);
+          if (topEl) slog('atribut kandidat teratas: ' + (describeElAttrs(topEl) || 'tidak ada'));
+          const ancDesc = ancestors.slice(0, 5).map(describeElAttrs).filter(Boolean);
+          if (ancDesc.length) slog('atribut leluhur klik: ' + ancDesc.join(' || ').slice(0, 400));
+        } catch (_) {}
         if (confident) {
           candidateMediaUrl = top.src;
           candidateMediaKind = top.kind;
