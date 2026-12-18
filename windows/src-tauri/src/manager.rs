@@ -311,6 +311,106 @@ fn valid_iana_timezone(raw: &str) -> bool {
   })
 }
 
+/// Normalisasi timezone ejaan Indonesia/umum ke IANA. Log live
+/// 2026-12-18: user menulis "Asia/Singapura" (ejaan Indonesia),
+/// Intl menolaknya dan patch tidak dipasang diam-diam ke
+/// Asia/Jakarta. Sekarang ejaan umum dikoreksi saat simpan dan
+/// saat dipakai; yang tetap tidak dikenal ditolak bersuara.
+fn normalize_timezone(raw: Option<&str>) -> Result<Option<String>, String> {
+  let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    return Ok(None);
+  };
+  // Kota/negara ejaan Indonesia -> segmen IANA.
+  fn alias(seg: &str) -> &str {
+    match seg {
+      "singapura" => "Singapore", "tokio" | "jepang" => "Tokyo",
+      "hongkong" | "hong_kong" => "Hong_Kong", "peking" | "beijing" => "Shanghai",
+      "hanoi" | "saigon" => "Ho_Chi_Minh", "rangoon" => "Yangon",
+      "dacca" => "Dhaka", "calcutta" | "bombay" | "mumbai" | "delhi" => "Kolkata",
+      "moskow" => "Moscow", "roma" => "Rome", "wina" => "Vienna",
+      "praha" => "Prague", "warsawa" => "Warsaw", "athena" => "Athens",
+      "lisboa" => "Lisbon", "kopenhagen" => "Copenhagen",
+      "brussel" => "Brussels", "kairo" => "Cairo",
+      "new_york" => "New_York", "los_angeles" => "Los_Angeles",
+      "kuala_lumpur" => "Kuala_Lumpur", "ho_chi_minh" => "Ho_Chi_Minh",
+      "sao_paulo" => "Sao_Paulo", "buenos_aires" => "Buenos_Aires",
+      "mexico_city" => "Mexico_City", "port_moresby" => "Port_Moresby",
+      "addis_ababa" => "Addis_Ababa", "dar_es_salaam" => "Dar_es_Salaam",
+      _ => "",
+    }
+  }
+  fn region_alias(seg: &str) -> &str {
+    match seg {
+      "eropa" => "Europe", "amerika" => "America", "afrika" => "Africa",
+      "pasifik" => "Pacific", "atlantik" => "Atlantic",
+      "asia" => "Asia", "europe" => "Europe", "america" => "America",
+      "africa" => "Africa", "australia" => "Australia",
+      "pacific" => "Pacific", "atlantic" => "Atlantic", "indian" => "Indian",
+      "antarctica" => "Antarctica", "arctic" => "Arctic", "etc" => "Etc",
+      _ => "",
+    }
+  }
+  let cleaned = raw.replace(' ', "_");
+  let lower = cleaned.to_ascii_lowercase();
+  // Nama kota tunggal yang umum -> zona penuh.
+  let bare = match lower.as_str() {
+    "singapura" | "singapore" => Some("Asia/Singapore"),
+    "tokio" | "tokyo" | "jepang" => Some("Asia/Tokyo"),
+    "jakarta" => Some("Asia/Jakarta"), "makassar" => Some("Asia/Makassar"),
+    "jayapura" => Some("Asia/Jayapura"), "bangkok" => Some("Asia/Bangkok"),
+    "kuala_lumpur" => Some("Asia/Kuala_Lumpur"),
+    "hongkong" | "hong_kong" => Some("Asia/Hong_Kong"),
+    "seoul" => Some("Asia/Seoul"), "shanghai" => Some("Asia/Shanghai"),
+    "taipei" => Some("Asia/Taipei"), "manila" => Some("Asia/Manila"),
+    "dubai" => Some("Asia/Dubai"), "karachi" => Some("Asia/Karachi"),
+    "kolkata" => Some("Asia/Kolkata"), "dhaka" => Some("Asia/Dhaka"),
+    "london" => Some("Europe/London"), "paris" => Some("Europe/Paris"),
+    "berlin" => Some("Europe/Berlin"), "moskow" | "moscow" => Some("Europe/Moscow"),
+    "sydney" => Some("Australia/Sydney"), "perth" => Some("Australia/Perth"),
+    "auckland" => Some("Pacific/Auckland"),
+    "new_york" => Some("America/New_York"),
+    "los_angeles" => Some("America/Los_Angeles"),
+    "utc" => Some("UTC"), "gmt" => Some("GMT"),
+    _ => None,
+  };
+  if let Some(z) = bare {
+    return Ok(Some(z.to_string()));
+  }
+  let parts: Vec<String> = cleaned
+    .split('/')
+    .enumerate()
+    .map(|(i, part)| {
+      let low = part.to_ascii_lowercase();
+      if i == 0 {
+        let r = region_alias(&low);
+        if !r.is_empty() { return r.to_string(); }
+      }
+      let a = alias(&low);
+      if !a.is_empty() { return a.to_string(); }
+      // Segmen lain: kapitalisasi tiap kata (asia/singapore,
+      // america/new_york yang belum dikenal alias).
+      low.split('_')
+        .map(|w| {
+          let mut c = w.chars();
+          match c.next() {
+            Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+            None => String::new(),
+          }
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+    })
+    .collect();
+  let normalized = parts.join("/");
+  if valid_iana_timezone(&normalized) {
+    Ok(Some(normalized))
+  } else {
+    Err(format!(
+      "Timezone \"{raw}\" tidak dikenal. Pakai nama IANA, misalnya Asia/Singapore, Asia/Tokyo, Asia/Jakarta."
+    ))
+  }
+}
+
 /// Jam mulai produksi wajib format HH:MM 00:00-23:59.
 fn valid_hhmm(raw: &str) -> bool {
   let bytes = raw.as_bytes();
@@ -579,9 +679,11 @@ fn open_account_popup(
   // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
   // sedangkan skrip for_all_frames terbukti jalan berurutan.
   if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
-    download_log(&format!("timezone akun input={} popup akun={account_id}", tz.trim()));
+    let used = normalize_timezone(Some(tz)).ok().flatten()
+      .unwrap_or_else(|| tz.trim().to_string());
+    download_log(&format!("timezone akun input={} dipakai={used} popup akun={account_id}", tz.trim()));
     builder = builder
-      .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(tz.trim()));
+      .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(&used));
   }
   builder = builder
   // Shim Save yang sama dengan webview akun: popup penampil/unduhan
@@ -1400,9 +1502,11 @@ impl AppManager {
     // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
     // sedangkan skrip for_all_frames terbukti jalan berurutan.
     if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      download_log(&format!("timezone akun input={} akun={}", tz.trim(), acc.id));
+      let used = normalize_timezone(Some(tz)).ok().flatten()
+        .unwrap_or_else(|| tz.trim().to_string());
+      download_log(&format!("timezone akun input={} dipakai={used} akun={}", tz.trim(), acc.id));
       builder = builder
-        .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(tz.trim()));
+        .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(&used));
     } else {
       download_log(&format!("timezone akun input=kosong akun={}", acc.id));
     }
@@ -2356,12 +2460,8 @@ impl AppManager {
         let raw_alias = arg0.get("alias").and_then(|v| v.as_str()).unwrap_or("").trim();
         let note = arg0.get("note").and_then(|v| v.as_str()).unwrap_or("").chars().take(120).collect::<String>();
         let proxy_url = normalize_account_proxy(arg0.get("proxyUrl").and_then(|v| v.as_str()))?;
-        let timezone = arg0
-          .get("timezone")
-          .and_then(|v| v.as_str())
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(String::from);
+        let timezone_raw = arg0.get("timezone").and_then(|v| v.as_str());
+        let timezone = normalize_timezone(timezone_raw)?;
         let tags: Vec<String> = arg0
           .get("tags")
           .and_then(|v| v.as_array())
@@ -2501,12 +2601,9 @@ impl AppManager {
             }
           }
           if arg0.get("timezone").is_some() {
-            let ntz = arg0
-              .get("timezone")
-              .and_then(|v| v.as_str())
-              .map(str::trim)
-              .filter(|s| !s.is_empty())
-              .map(String::from);
+            let ntz = normalize_timezone(
+              arg0.get("timezone").and_then(|v| v.as_str()),
+            )?;
             if st.store.accounts[idx].timezone != ntz {
               st.store.accounts[idx].timezone = ntz;
               needs_recreate = true;
@@ -4105,8 +4202,8 @@ impl AppManager {
         };
         // Timezone masuk divalidasi format IANA sederhana.
         if let Some(tz) = acc.timezone.clone() {
-          if valid_iana_timezone(&tz) {
-            acc.timezone = Some(tz.trim().to_string());
+          if let Ok(normalized) = normalize_timezone(Some(&tz)) {
+            acc.timezone = normalized;
           } else {
             s.notes.push(format!(
               "Akun {}: timezone dari backup tidak dikenal, tidak dipasang.",
