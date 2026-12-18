@@ -515,6 +515,7 @@ fn open_account_popup(
     mgr_dl.handle_download_event(&app_dl, event)
   });
   // Popup di dalam popup (mis. langkah OAuth berikutnya) diperlakukan sama.
+  let mgr_nested = Arc::clone(&mgr);
   let app_nested = app.clone();
   let account_nested = account_id.clone();
   let popups_nested = Arc::clone(&popups);
@@ -524,7 +525,7 @@ fn open_account_popup(
   let tz_nested = timezone;
   builder = builder.on_new_window(move |u, f| {
     open_account_popup(
-      Arc::clone(&mgr),
+      Arc::clone(&mgr_nested),
       &app_nested,
       account_nested.clone(),
       Arc::clone(&popups_nested),
