@@ -404,7 +404,8 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (hatchAvatarSrcs().has(name)) return;
             out.push({ url: name,
               size: Math.round(e.transferSize || e.encodedBodySize || 0),
-              ageMs: Math.round(performance.now() - (e.startTime || 0)) });
+              ageMs: Math.round(performance.now() - (e.startTime || 0)),
+              start: e.startTime || 0 });
           });
         } catch (_) {}
         return out;
@@ -707,11 +708,76 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       // membukanya. Gagal di tahap mana pun = notice + log, chat
       // tidak ditinggal dalam keadaan aneh sebisa mungkin.
       const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      // Kumpulkan elemen termasuk di shadow DOM (penampil bisa
+      // memakai komponen dengan shadow root; querySelectorAll biasa
+      // tidak menembusnya sehingga elemen video tidak terlihat).
+      const collectDeep = (root, selector, out, depth) => {
+        out = out || []; depth = depth || 0;
+        if (!root || depth > 6 || out.length > 200) return out;
+        try {
+          if (root.querySelectorAll) {
+            root.querySelectorAll(selector).forEach((el) => out.push(el));
+            root.querySelectorAll('*').forEach((el) => {
+              if (el.shadowRoot) collectDeep(el.shadowRoot, selector, out, depth + 1);
+            });
+          }
+        } catch (_) {}
+        return out;
+      };
+      const viewerRoot = () => document.querySelector(
+        '[role="dialog"], [aria-modal="true"]') || document.body;
+      // Instrumentasi isi dialog penampil: tombol (label/aria/ukuran/
+      // disabled), media img/video/canvas (ukuran+skema host sumber),
+      // iframe (skema host+ukuran), kemampuan codec. Tanpa URL
+      // bertoken/kredensial/isi berkas. Dari log ini terbukti apakah
+      // penampil punya tombol Play, hanya poster, iframe pemutar,
+      // atau tidak membuat elemen video sama sekali.
+      const describeViewer = (stage) => {
+        try {
+          const root = viewerRoot();
+          const isDialog = root !== document.body;
+          const btns = collectDeep(root, 'button, [role="button"], a')
+            .slice(0, 14).map((b) => {
+              const r = b.getBoundingClientRect();
+              const label = String(b.getAttribute('aria-label') || b.textContent || '')
+                .replace(/\s+/g, ' ').trim().slice(0, 30);
+              return '"' + label + '" ' + Math.round(r.width) + 'x' + Math.round(r.height)
+                + (b.disabled || b.getAttribute('aria-disabled') === 'true' ? ' disabled' : '');
+            });
+          const media = collectDeep(root, 'video, img, canvas')
+            .slice(0, 10).map((m) => {
+              const r = m.getBoundingClientRect();
+              const src = m.currentSrc || m.src || '';
+              return m.tagName.toLowerCase() + ' ' + Math.round(r.width) + 'x'
+                + Math.round(r.height)
+                + (isHatchAvatarMedia(m) ? ' avatar-hatch' : '')
+                + (src ? ' ' + schemeHost(src) : ' tanpa-sumber');
+            });
+          const frames = collectDeep(root, 'iframe').slice(0, 6).map((f) => {
+            const r = f.getBoundingClientRect();
+            return Math.round(r.width) + 'x' + Math.round(r.height)
+              + ' ' + schemeHost(f.src || 'about:blank');
+          });
+          let codec = '';
+          try {
+            const probe = document.createElement('video');
+            codec = ' mp4=' + (probe.canPlayType('video/mp4') || 'tidak')
+              + ' webm=' + (probe.canPlayType('video/webm') || 'tidak');
+          } catch (_) {}
+          slog('isi penampil (' + stage + ') dialog=' + isDialog
+            + ' tombol=[' + btns.join(' | ') + ']'
+            + ' media=[' + media.join(' | ') + ']'
+            + ' iframe=[' + frames.join(' | ') + ']' + codec);
+        } catch (err) {
+          slog('isi penampil (' + stage + ') gagal dicatat: '
+            + String(err && err.message || err));
+        }
+      };
       const viewerVideoSrc = (beforeSrcs) => {
         const vw2 = window.innerWidth || 0; const vh2 = window.innerHeight || 0;
         let best = '';
-        document.querySelectorAll('video').forEach((v) => {
-          if (best || isHatchAvatarMedia(v)) return;
+        const consider = (v) => {
+          if (best || !v || isHatchAvatarMedia(v)) return;
           const srcs = videoSourcesOf(v).filter((u) => !hatchAvatarSrcs().has(u));
           if (!srcs.length) return;
           const r = v.getBoundingClientRect();
@@ -719,7 +785,18 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const covers = vw2 > 0 && vh2 > 0 && r.width * r.height > vw2 * vh2 * 0.2;
           const isNew = srcs.some((u) => !beforeSrcs.has(u));
           if (inDialog || covers || isNew) best = srcs[0];
-        });
+        };
+        collectDeep(document, 'video').forEach(consider);
+        // Iframe pemutar same-origin: video bisa ada di dokumennya.
+        if (!best) {
+          collectDeep(document, 'iframe').forEach((f) => {
+            try {
+              if (f.contentDocument) {
+                f.contentDocument.querySelectorAll('video').forEach(consider);
+              }
+            } catch (_) {}
+          });
+        }
         return best;
       };
       const closeViewer = async () => {
@@ -749,49 +826,149 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         document.querySelectorAll('video').forEach((v) => {
           if (!isHatchAvatarMedia(v)) videoSourcesOf(v).forEach((u) => beforeSrcs.add(u));
         });
+        const beforePerf = new Set(performanceVideoResources().map((r) => r.url));
+        const startPerf = performance.now();
         const hadDialog = Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
         const target = (thumb.closest && thumb.closest('button, a, [role="button"]')) || thumb;
+        // MutationObserver: catat elemen video/iframe/dialog yang
+        // ditambahkan sesudah penampil dibuka, walau kemudian hilang.
+        let moVideo = 0; let moFrame = 0; let moDialog = 0;
+        let observer = null;
+        try {
+          observer = new MutationObserver((muts) => {
+            muts.forEach((mu) => {
+              mu.addedNodes.forEach((n) => {
+                if (!n || n.nodeType !== 1) return;
+                const tag = n.tagName || '';
+                if (tag === 'VIDEO') moVideo++;
+                if (tag === 'IFRAME') moFrame++;
+                if (n.getAttribute && (n.getAttribute('role') === 'dialog'
+                  || n.getAttribute('aria-modal') === 'true')) moDialog++;
+                if (n.querySelectorAll) {
+                  moVideo += n.querySelectorAll('video').length;
+                  moFrame += n.querySelectorAll('iframe').length;
+                }
+              });
+            });
+          });
+          observer.observe(document.documentElement,
+            { childList: true, subtree: true });
+        } catch (_) {}
         slog('watchdog penampil: membuka penampil media dari thumbnail pesan');
         try { target.click(); } catch (err) {
           slog('watchdog penampil: klik thumbnail gagal: '
             + String(err && err.message || err));
+          if (observer) observer.disconnect();
           return '';
         }
-        let playClicked = false;
-        for (let i = 0; i < 24; i++) {
-          await sleepMs(250);
-          // Penampil bisa berhenti di poster img + tombol play; elemen
-          // video non-avatar baru dibuat sesudah play diklik. Klik
-          // sekali tombol play/putar di dialog/penampil (bukan tombol
-          // chat biasa) supaya sumber video muncul untuk Save dan
-          // jalur play yang sama terbukti di log.
-          if (!playClicked && i >= 2) {
+        // Tunggu bertahap sampai ~15 detik. Percobaan play berjenjang:
+        // (1) tombol berlabel Play/Putar, (2) klik tengah penampil
+        // (overlay/canvas/poster tanpa label), (3) tombol/overlay
+        // sekali lagi, (4) video.play() langsung bila elemennya ada
+        // tetapi sumbernya belum terbaca. Setiap percobaan dicatat.
+        const playAttempts = new Set();
+        const tryPlay = (stage) => {
+          if (playAttempts.has(stage)) return;
+          const root = viewerRoot();
+          if (stage === 'tombol' || stage === 'tombol-2') {
+            const playBtn = collectDeep(root, 'button, [role="button"]')
+              .find((b) => {
+                const bl = String(b.getAttribute('aria-label') || b.getAttribute('title')
+                  || b.textContent || '');
+                const br = b.getBoundingClientRect();
+                return /\b(play|putar)\b/i.test(bl) && br.width > 0 && br.height > 0
+                  && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+              });
+            if (playBtn) {
+              playAttempts.add(stage);
+              slog('watchdog penampil: klik tombol play penampil (' + stage + ')');
+              try { playBtn.click(); } catch (_) {}
+              return;
+            }
+            if (stage === 'tombol') return; // coba lagi tahap berikut
+          }
+          if (stage === 'tengah' || stage === 'tombol-2') {
+            // Overlay tengah: elemen teratas di tengah dialog/viewport.
+            // Jangan klik Share/More/Close; yang diklik poster/canvas/
+            // overlay pemutar itu sendiri.
             try {
-              const playBtn = Array.from(document.querySelectorAll(
-                '[role="dialog"] button, [aria-modal="true"] button, button'))
-                .find((b) => {
-                  const bl = String(b.getAttribute('aria-label') || b.textContent || '');
-                  const br = b.getBoundingClientRect();
-                  return /\b(play|putar)\b/i.test(bl) && br.width > 0 && br.height > 0
-                    && (b.closest('[role="dialog"], [aria-modal="true"]')
-                      || br.width >= 40);
-                });
-              if (playBtn) {
-                playClicked = true;
-                slog('watchdog penampil: klik tombol play penampil');
-                playBtn.click();
+              const rr = root === document.body
+                ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+                : root.getBoundingClientRect();
+              const cx = rr.left + rr.width / 2; const cy = rr.top + rr.height / 2;
+              const el = document.elementFromPoint(cx, cy);
+              if (el && !isHatchAvatarMedia(el)) {
+                const lbl = String(el.getAttribute && (el.getAttribute('aria-label') || '')
+                  || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 30);
+                if (!/share|more options|close|tutup/i.test(lbl)) {
+                  playAttempts.add(stage);
+                  slog('watchdog penampil: klik tengah penampil (' + stage + ') elemen='
+                    + String(el.tagName || '').toLowerCase()
+                    + ' label="' + lbl + '"');
+                  const clickTarget = (el.closest
+                    && el.closest('button, [role="button"]')) || el;
+                  clickTarget.click();
+                }
               }
             } catch (_) {}
           }
-          const src = viewerVideoSrc(beforeSrcs);
-          if (src) {
-            slog('watchdog penampil: sumber video ditemukan ' + schemeHost(src));
-            return src;
+        };
+        let described = 0;
+        try {
+          for (let i = 0; i < 60; i++) {
+            await sleepMs(250);
+            if (i === 3 || i === 20) { describeViewer('t+' + (i * 250) + 'ms'); described++; }
+            if (i === 2) tryPlay('tombol');
+            if (i === 8) tryPlay('tengah');
+            if (i === 20) tryPlay('tombol-2');
+            const src = viewerVideoSrc(beforeSrcs);
+            if (src) {
+              slog('watchdog penampil: sumber video ditemukan ' + schemeHost(src));
+              return src;
+            }
+            // Elemen video ada tetapi sumber belum terbaca: paksa
+            // load/play sekali, peristiwa videonya tercatat terpisah.
+            if (i === 12 || i === 32) {
+              collectDeep(document, 'video').forEach((v) => {
+                if (isHatchAvatarMedia(v)) return;
+                try {
+                  slog('watchdog penampil: video.play() langsung readyState='
+                    + v.readyState + ' networkState=' + v.networkState);
+                  const pr = v.play();
+                  if (pr && pr.catch) pr.catch((e) => slog(
+                    'watchdog penampil: play() ditolak: '
+                    + String(e && e.name || e)));
+                } catch (e) {
+                  slog('watchdog penampil: play() error: '
+                    + String(e && e.name || e));
+                }
+              });
+            }
+            // Resource video BARU sesudah penampil dibuka: ambil dari
+            // situ bila elemen video tetap tidak ada. Hanya resource
+            // yang muncul sesudah klik thumbnail dan bukan avatar,
+            // supaya video pesan lain tidak tertukar.
+            if (i >= 8) {
+              const fresh = performanceVideoResources()
+                .filter((r) => !beforePerf.has(r.url) && r.start >= startPerf - 50)
+                .sort((a, b) => b.size - a.size)[0];
+              if (fresh) {
+                slog('watchdog penampil: sumber dari performance resource baru '
+                  + schemeHost(fresh.url) + ' ukuran=' + fresh.size);
+                return fresh.url;
+              }
+            }
           }
+        } finally {
+          if (observer) observer.disconnect();
         }
+        describeViewer('akhir');
         slog('watchdog penampil: elemen video non-avatar tidak muncul'
           + ' dialogBaru=' + Boolean(!hadDialog
-            && document.querySelector('[role="dialog"], [aria-modal="true"]')));
+            && document.querySelector('[role="dialog"], [aria-modal="true"]'))
+          + ' mutasiVideo=' + moVideo + ' mutasiIframe=' + moFrame
+          + ' mutasiDialog=' + moDialog
+          + ' percobaanPlay=' + Array.from(playAttempts).join(','));
         if (!hadDialog) await closeViewer();
         return '';
       };
@@ -937,6 +1114,32 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
               } catch (_) {}
             }, true);
           });
+      } catch (_) {}
+      // Diagnosis play manual: klik thumbnail/tombol play di luar
+      // Save dicatat isi penampilnya sesudah jeda, supaya log
+      // membuktikan apakah penampil membuat elemen video saat user
+      // sendiri yang membuka, atau berhenti di poster saja.
+      try {
+        document.addEventListener('click', (ev) => {
+          try {
+            if (inSaveWindow()) return;
+            const t = ev.target;
+            if (!t || !t.closest) return;
+            const btn = t.closest('button, [role="button"]');
+            const bl = btn ? String(btn.getAttribute('aria-label')
+              || btn.textContent || '') : '';
+            const media = t.closest('img, video, canvas');
+            const isPlay = /\b(play|putar)\b/i.test(bl);
+            if (!isPlay && !media) return;
+            if (media && isHatchAvatarMedia(media)) return;
+            const r = (media || btn).getBoundingClientRect();
+            if (r.width < 80 || r.height < 80) return;
+            slog('klik media/play manual label="' + bl.replace(/\s+/g, ' ').trim().slice(0, 30)
+              + '" media=' + (media ? media.tagName.toLowerCase() : 'tidak-ada'));
+            setTimeout(() => describeViewer('play-manual+800ms'), 800);
+            setTimeout(() => describeViewer('play-manual+3s'), 3000);
+          } catch (_) {}
+        }, true);
       } catch (_) {}
       // Instrumentasi jalur Save yang lolos dari shim: fetch/XHR/
       // createObjectURL/error hanya dicatat dalam jendela sesudah klik
