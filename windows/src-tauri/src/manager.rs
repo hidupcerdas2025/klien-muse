@@ -340,6 +340,17 @@ fn valid_hhmm(raw: &str) -> bool {
 /// (--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection) dan
 /// --proxy-server dari proxy_url harus ditulis ulang di sini, kalau tidak
 /// akun berproxy diam-diam keluar lewat IP rumah.
+/// User agent browser desktop biasa (Chrome Windows) untuk webview
+/// akun + popup, tanpa penanda Edg/WebView2. Log kemampuan
+/// 2026-12-18: UA bawaan WebView2 berakhiran Edg/159 dan brands
+/// memuat "Microsoft Edge WebView2"; di browser HP user video chat
+/// bisa diputar+diunduh, di webview ini situs tidak membuat pemutar
+/// dan Save tidak meminta URL. Versi mayor mengikuti Chromium
+/// WebView2 terpasang saat log diambil; samakan dengan brands di
+/// muse_scripts::IDENTITY_INIT_JS bila naik mayor.
+const ACCOUNT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+  AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
 fn account_browser_args(proxy_url: Option<&Url>) -> String {
   let mut args = String::from(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -543,6 +554,18 @@ fn open_account_popup(
   // Argumen sama persis dengan webview akun (autoplay + proxy) agar
   // environment WebView2 popup konsisten dengan opener-nya.
   .additional_browser_args(&browser_args)
+  // Identitas browser desktop biasa, sama dengan webview akun:
+  // UA tanpa Edg/WebView2 + brands JS selaras, dipasang paling awal
+  // sebelum skrip situs membaca navigator.
+  .user_agent(ACCOUNT_USER_AGENT)
+  .initialization_script_for_all_frames(muse_scripts::IDENTITY_INIT_JS);
+  // Timezone akun dipasang SEBELUM shim Save: log kemampuan di shim
+  // membaca Intl saat shim jalan, jadi urutan lama (timezone sesudah
+  // shim) membuat log selalu menunjukkan timezone sistem PC.
+  if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
+    builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+  }
+  builder = builder
   // Shim Save yang sama dengan webview akun: popup penampil/unduhan
   // sebelumnya tidak punya skrip injeksi apa pun, jadi Save di popup
   // tidak pernah sampai handler unduhan. Shim hanya aktif di host
@@ -569,9 +592,6 @@ fn open_account_popup(
   });
   if let Some(px) = &proxy_url {
     builder = builder.proxy_url(px.clone());
-  }
-  if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
-    builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
   }
   // Unduhan dari popup (mis. tautan video/file chat yang membuka jendela
   // baru) memakai handler yang sama dengan webview akun: simpan ke folder
@@ -1340,15 +1360,21 @@ impl AppManager {
     )
     .data_directory(profile_dir)
     .focused(foreground)
+    // Identitas browser desktop biasa: UA tanpa Edg/WebView2 dan
+    // brands JS selaras, dipasang paling awal sebelum skrip situs.
+    .user_agent(ACCOUNT_USER_AGENT)
+    .initialization_script_for_all_frames(muse_scripts::IDENTITY_INIT_JS);
+    // Timezone akun sebelum shim Save supaya log kemampuan dan situs
+    // membaca timezone akun (mis. Asia/Tokyo), bukan sistem PC.
+    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+    }
+    builder = builder
     .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
     .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
     .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
     .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS)
     .initialization_script(muse_scripts::RUNTIME_INIT_JS);
-
-    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
-    }
     if let Some(px) = &effective_proxy {
       builder = builder.proxy_url(px.clone());
     }
