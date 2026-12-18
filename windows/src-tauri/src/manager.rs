@@ -395,6 +395,39 @@ fn media_permission_response(
 /// kamus i18n EN/ID seperti notice lain). Dipakai supaya penolakan
 /// navigasi/popup tidak lagi diam-diam. Hanya skema yang disebut,
 /// bukan URL penuh (bisa memuat token tautan unduhan).
+/// Log diagnostik unduhan ke %TEMP%\muse-switcher-download.log
+/// (pola log jembatan proxy). Hanya skema+host, jalur shim, nama
+/// berkas, ukuran, dan hasil — tanpa URL penuh bertoken, tanpa
+/// kredensial, tanpa isi berkas. Dipakai satu putaran diagnosis
+/// berikutnya bila Save video chat masih gagal: baris shim dari
+/// halaman disedot probe (lihat drain_save_log), baris backend dari
+/// handler unduhan/navigasi/popup ditulis langsung di sini.
+static DOWNLOAD_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn download_log(line: &str) {
+  let _guard = DOWNLOAD_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  let path = std::env::temp_dir().join("muse-switcher-download.log");
+  if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+    let _ = std::fs::OpenOptions::new()
+      .write(true)
+      .truncate(true)
+      .open(&path);
+  }
+  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    use std::io::Write as _;
+    let _ = writeln!(f, "{} {line}", now_ms());
+  }
+}
+
+/// Skema+host saja untuk log; path/query URL unduhan bisa memuat token.
+fn url_scheme_host(url: &Url) -> String {
+  format!(
+    "{}://{}",
+    url.scheme(),
+    url.host_str().unwrap_or("")
+  )
+}
+
 fn notify_notice(mgr: &Arc<AppManager>, app: &AppHandle, msg: String) {
   let mgr_c = Arc::clone(mgr);
   let app_c = app.clone();
@@ -411,6 +444,10 @@ fn notify_blocked_navigation(mgr: &Arc<AppManager>, app: &AppHandle, url: &Url) 
   // about:/blob:/data: media yang ditolak adalah urusan internal
   // pemutar; yang perlu dijelaskan ke user adalah tautan http/skema
   // eksternal yang benar-benar dia klik.
+  download_log(&format!(
+    "navigasi ditolak {}",
+    url_scheme_host(url)
+  ));
   if matches!(url.scheme(), "about" | "blob") {
     return;
   }
@@ -446,9 +483,17 @@ fn open_account_popup(
   timezone: Option<String>,
 ) -> tauri::webview::NewWindowResponse<tauri::Wry> {
   if !popup_url_allowed(&url) {
+    download_log(&format!(
+      "popup ditolak {} akun={account_id}",
+      url_scheme_host(&url)
+    ));
     notify_blocked_navigation(&mgr, app, &url);
     return tauri::webview::NewWindowResponse::Deny;
   }
+  download_log(&format!(
+    "popup dibuka {} akun={account_id}",
+    url_scheme_host(&url)
+  ));
   // Akun berproxy (jembatan bertoken): popup TIDAK boleh mulai memuat
   // URL jaringan sebelum handler token terpasang, kalau tidak
   // permintaan pertama kena 407 dan unduhan/preview/connect gagal.
@@ -489,7 +534,7 @@ fn open_account_popup(
   // sebelumnya tidak punya skrip injeksi apa pun, jadi Save di popup
   // tidak pernah sampai handler unduhan. Shim hanya aktif di host
   // muse.ai / frame turunan muse.ai, halaman OAuth tidak disentuh.
-  .initialization_script(muse_scripts::SAVE_SHIM_INIT_JS)
+  .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS)
   .on_permission_request(|_wv, kind| media_permission_response(kind))
   .on_navigation({
     let mgr_nav = Arc::clone(&mgr);
@@ -1283,7 +1328,7 @@ impl AppManager {
     .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
     .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
     .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
-    .initialization_script(muse_scripts::SAVE_SHIM_INIT_JS)
+    .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS)
     .initialization_script(muse_scripts::RUNTIME_INIT_JS);
 
     if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1475,6 +1520,10 @@ impl AppManager {
               .map(|s| s.to_string())
           })
           .unwrap_or_else(|| format!("muse-file-{}", now_ms()));
+        download_log(&format!(
+          "on_download diminta {} nama={suggested}",
+          url_scheme_host(url)
+        ));
         let dl_dir = self.effective_download_dir();
         let dest = Self::reserve_downloads_dest(&dl_dir, &suggested);
         *destination = dest.clone();
@@ -1561,6 +1610,15 @@ impl AppManager {
         true
       }
       tauri::webview::DownloadEvent::Finished { url, path, success } => {
+        download_log(&format!(
+          "on_download selesai {} sukses={success} berkas={}",
+          url_scheme_host(url),
+          path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("-")
+        ));
         let url_key = url.as_str().to_string();
         let mgr = Arc::clone(self);
         let app_c = app.clone();
@@ -1702,6 +1760,40 @@ impl AppManager {
     let ids: Vec<String> = self.inner.lock().await.warm_pool.keys().cloned().collect();
     for id in ids {
       self.sync_plugins_to_account(app, &id).await;
+    }
+  }
+
+  /// Sedot log diagnosis Save dari frame atas webview/popup ke berkas
+  /// %TEMP%\muse-switcher-download.log. Baris berawalan NOTICE: dari
+  /// shim diteruskan jadi notice aplikasi, karena notice di halaman
+  /// bisa tertutup penampil video layar penuh.
+  async fn drain_save_log(&self, app: &AppHandle, label: &str) {
+    let Some(wv) = app.get_webview(label) else {
+      return;
+    };
+    let Some(val) = Self::eval_json(
+      &wv,
+      "window.__museSaveLogDrain ? window.__museSaveLogDrain() : '[]'",
+    )
+    .await
+    else {
+      return;
+    };
+    let Some(lines) = val.as_array() else {
+      return;
+    };
+    let mut notice: Option<String> = None;
+    for line in lines.iter().filter_map(|v| v.as_str()) {
+      download_log(&format!("[{label}] {line}"));
+      if let Some(idx) = line.find("NOTICE: ") {
+        notice = Some(line[idx + "NOTICE: ".len()..].to_string());
+      }
+    }
+    if let Some(msg) = notice {
+      let mut st = self.inner.lock().await;
+      st.notice = Some(msg);
+      drop(st);
+      self.emit_snapshot(app).await;
     }
   }
 
@@ -1907,8 +1999,23 @@ impl AppManager {
             .collect();
           (fg, bgs)
         };
-        if let Some(id) = fg {
+        if let Some(id) = fg.clone() {
           mgr_probe.probe_account_view(&app_probe, &id).await;
+          let fg_label = {
+            let st = mgr_probe.inner.lock().await;
+            st.warm_pool.get(&id).map(|e| e.webview_label.clone())
+          };
+          if let Some(label) = fg_label {
+            mgr_probe.drain_save_log(&app_probe, &label).await;
+          }
+        }
+        let popup_labels: Vec<String> = mgr_probe
+          .popup_registry
+          .lock()
+          .map(|reg| reg.values().flatten().cloned().collect())
+          .unwrap_or_default();
+        for label in popup_labels {
+          mgr_probe.drain_save_log(&app_probe, &label).await;
         }
         for bg in bg_ids {
           mgr_probe.probe_background_bot_status(&app_probe, &bg).await;
