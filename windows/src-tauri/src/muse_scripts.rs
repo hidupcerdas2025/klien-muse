@@ -202,6 +202,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       let candidateMediaAt = 0;
       let candidateUncertain = false;
       let candidateExpectVideo = false;
+      let candidateThumbEl = null;
       let candidateBlob = null;
       let candidateBlobAt = 0;
       let saveInflight = 0;
@@ -318,6 +319,39 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         return out.filter(Boolean);
       };
       const looksLikeVideoUrl = (u) => /\.(mp4|webm|mov|m4v|mpg|mpeg)(\?|#|$)/i.test(String(u || ''));
+      // Avatar Muse teridentifikasi jelas di log user 10:28 UTC:
+      // data-hatch-avatar-layer/slot dan
+      // data-hatch-media-owner=avatar-layer pada elemen videonya.
+      // Media seperti itu (atau di dalam leluhur ber-atribut itu)
+      // dikecualikan MUTLAK: tidak pernah jadi kandidat, sumber
+      // terkait, atau sumber performance resource, apa pun skor dan
+      // konteks videonya. Bonus konteks video sebelumnya justru
+      // mengangkat avatar 128x128 ini mengalahkan thumbnail pesan.
+      const isHatchAvatarMedia = (el) => {
+        let n = el;
+        for (let i = 0; n && i < 12; i++) {
+          if (n.attributes) {
+            for (const a of Array.from(n.attributes)) {
+              if (a.name.startsWith('data-hatch-avatar-')) return true;
+              if (a.name === 'data-hatch-media-owner'
+                && String(a.value).toLowerCase() === 'avatar-layer') return true;
+            }
+          }
+          n = n.parentElement;
+        }
+        return false;
+      };
+      const hatchAvatarSrcs = () => {
+        const out = new Set();
+        try {
+          document.querySelectorAll('video, img').forEach((m) => {
+            if (!isHatchAvatarMedia(m)) return;
+            [m.currentSrc, m.src, m.poster].forEach((u) => { if (u) out.add(u); });
+            if (m.tagName === 'VIDEO') videoSourcesOf(m).forEach((u) => out.add(u));
+          });
+        } catch (_) {}
+        return out;
+      };
 
       // Diagnosis putaran kelima (log user 09:00/09:17 UTC): video
       // chat di DOM hanya berupa img blob thumbnail/poster, tidak ada
@@ -366,6 +400,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             const isVideo = looksLikeVideoUrl(name)
               || e.initiatorType === 'video' || e.initiatorType === 'media';
             if (!isVideo) return;
+            if (hatchAvatarSrcs().has(name)) return;
             out.push({ url: name,
               size: Math.round(e.transferSize || e.encodedBodySize || 0),
               ageMs: Math.round(performance.now() - (e.startTime || 0)) });
@@ -400,6 +435,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (vh > 0 && ar.height > vh * 1.2) return;
           } catch (_) {}
           anc.querySelectorAll('video').forEach((v) => {
+            if (isHatchAvatarMedia(v)) return;
             contextVideo = true;
             videoSourcesOf(v).forEach((u) => {
               if (!relatedVideoSrcs.includes(u)) relatedVideoSrcs.push(u);
@@ -435,7 +471,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
               + ' ' + String(el.className && el.className.baseVal !== undefined
                 ? el.className.baseVal : el.className || '');
             if (/\b(video|play|putar)\b/i.test(marker)) contextVideo = true;
-            if (el.attributes) {
+            if (el.attributes && !isHatchAvatarMedia(el)) {
               for (const a of Array.from(el.attributes)) {
                 if (!a.name.startsWith('data-')) continue;
                 if (looksLikeVideoUrl(a.value)) {
@@ -473,6 +509,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             const vr = v.getBoundingClientRect();
             const vs = videoSourcesOf(v);
             return Math.round(vr.width) + 'x' + Math.round(vr.height)
+              + (isHatchAvatarMedia(v) ? ' avatar-hatch' : '')
               + ' sumber=' + (vs.length ? schemeHost(vs[0]) : 'tidak-ada');
           }).join(' | '));
         }
@@ -502,7 +539,8 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             + String(m.getAttribute('aria-label') || '') + ' '
             + String(m.className || '');
           let exclude = '';
-          if (w <= 96 && h <= 96) exclude = 'kecil-avatar';
+          if (isHatchAvatarMedia(m)) exclude = 'avatar-hatch';
+          else if (w <= 96 && h <= 96) exclude = 'kecil-avatar';
           else if (w < 110 || h < 110) exclude = 'terlalu-kecil';
           else if (/avatar|profile|profil/i.test(hint)) exclude = 'label-avatar';
           else if (m.closest && m.closest('header, nav, aside, [role="banner"]')
@@ -521,6 +559,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           let isPoster = false;
           if (kind === 'img') {
             isPoster = allVideos.some((v) => {
+              if (isHatchAvatarMedia(v)) return false;
               if (v.poster && src && v.poster === src) return true;
               const vr = v.getBoundingClientRect();
               const ox = Math.max(0, Math.min(r.right, vr.right) - Math.max(r.left, vr.left));
@@ -581,6 +620,21 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const ancDesc = ancestors.slice(0, 5).map(describeElAttrs).filter(Boolean);
           if (ancDesc.length) slog('atribut leluhur klik: ' + ancDesc.join(' || ').slice(0, 400));
         } catch (_) {}
+        // Thumbnail pesan terkait klik disimpan sebagai pintu masuk
+        // penampil media: bila konteksnya video tetapi sumbernya
+        // tidak ada di DOM chat, watchdog membuka penampil dari
+        // thumbnail ini dan menunggu elemen video non-avatar.
+        candidateThumbEl = null;
+        try {
+          const thumbCand = scored.filter((c) => c.kind === 'img' && !c.exclude
+            && c.ancestorDepth >= 0)
+            .sort((a, b) => (a.ancestorDepth - b.ancestorDepth) || (a.dist - b.dist))[0]
+            || scored.filter((c) => c.kind === 'img' && !c.exclude)[0];
+          if (thumbCand) {
+            candidateThumbEl = els.find((m) => (m.currentSrc || m.src || '') === thumbCand.src
+              && !isHatchAvatarMedia(m)) || null;
+          }
+        } catch (_) {}
         if (confident) {
           candidateMediaUrl = top.src;
           candidateMediaKind = top.kind;
@@ -593,6 +647,100 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           candidateUncertain = true;
         }
         return confident;
+      };
+
+      // Unduh satu URL media di webview akun ini: fetch keluar lewat
+      // proxy/jembatan akun yang sama, gagal berhenti dengan error
+      // yang jadi notice — TANPA fallback IP PC/rumah.
+      const downloadMediaUrl = async (url, expectVideo) => {
+        const fallbackName = expectVideo ? 'muse-video.mp4' : 'muse-image.jpg';
+        if (String(url).startsWith('blob:') || String(url).startsWith('data:')) {
+          triggerDownload(url, fallbackName);
+          return;
+        }
+        const resp = await fetch(url, { credentials: 'include' });
+        const ct = resp.headers.get('content-type') || '';
+        const cd = resp.headers.get('content-disposition') || '';
+        slog('watchdog fetch ' + schemeHost(url) + ' status=' + resp.status
+          + ' tipe=' + ct + ' disposition=' + Boolean(cd));
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        if (expectVideo && /^image\//i.test(ct)) {
+          throw new Error('hasil unduhan ternyata gambar (' + ct
+            + '), bukan video; dibatalkan agar tidak menyimpan poster');
+        }
+        const blob = await resp.blob();
+        saveBlob(blob, nameForType(fileNameFrom(url, cd, fallbackName), ct, fallbackName));
+      };
+      // Konteks video tetapi sumbernya tidak ada di DOM chat (video
+      // hanya thumbnail img blob): buka penampil media dari thumbnail
+      // pesan yang di-Save, tunggu elemen video NON-avatar muncul,
+      // ambil sumbernya. Penampil ditutup lagi bila watchdog yang
+      // membukanya. Gagal di tahap mana pun = notice + log, chat
+      // tidak ditinggal dalam keadaan aneh sebisa mungkin.
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const viewerVideoSrc = (beforeSrcs) => {
+        const vw2 = window.innerWidth || 0; const vh2 = window.innerHeight || 0;
+        let best = '';
+        document.querySelectorAll('video').forEach((v) => {
+          if (best || isHatchAvatarMedia(v)) return;
+          const srcs = videoSourcesOf(v).filter((u) => !hatchAvatarSrcs().has(u));
+          if (!srcs.length) return;
+          const r = v.getBoundingClientRect();
+          const inDialog = Boolean(v.closest && v.closest('[role="dialog"], [aria-modal="true"]'));
+          const covers = vw2 > 0 && vh2 > 0 && r.width * r.height > vw2 * vh2 * 0.2;
+          const isNew = srcs.some((u) => !beforeSrcs.has(u));
+          if (inDialog || covers || isNew) best = srcs[0];
+        });
+        return best;
+      };
+      const closeViewer = async () => {
+        try {
+          if (document.fullscreenElement && document.exitFullscreen) {
+            await document.exitFullscreen().catch(() => {});
+          }
+        } catch (_) {}
+        try {
+          const btn = document.querySelector(
+            '[role="dialog"] button[aria-label*="close" i], [role="dialog"] button[aria-label*="tutup" i], [aria-modal="true"] button[aria-label*="close" i]');
+          if (btn) { btn.click(); await sleepMs(300); return; }
+        } catch (_) {}
+        try {
+          document.dispatchEvent(new KeyboardEvent('keydown',
+            { key: 'Escape', code: 'Escape', bubbles: true }));
+          await sleepMs(300);
+        } catch (_) {}
+      };
+      const tryOpenViewerForVideo = async () => {
+        const thumb = candidateThumbEl;
+        if (!thumb || !thumb.isConnected) {
+          slog('watchdog penampil: thumbnail pesan tidak tersedia');
+          return '';
+        }
+        const beforeSrcs = new Set();
+        document.querySelectorAll('video').forEach((v) => {
+          if (!isHatchAvatarMedia(v)) videoSourcesOf(v).forEach((u) => beforeSrcs.add(u));
+        });
+        const hadDialog = Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+        const target = (thumb.closest && thumb.closest('button, a, [role="button"]')) || thumb;
+        slog('watchdog penampil: membuka penampil media dari thumbnail pesan');
+        try { target.click(); } catch (err) {
+          slog('watchdog penampil: klik thumbnail gagal: '
+            + String(err && err.message || err));
+          return '';
+        }
+        for (let i = 0; i < 24; i++) {
+          await sleepMs(250);
+          const src = viewerVideoSrc(beforeSrcs);
+          if (src) {
+            slog('watchdog penampil: sumber video ditemukan ' + schemeHost(src));
+            return src;
+          }
+        }
+        slog('watchdog penampil: elemen video non-avatar tidak muncul'
+          + ' dialogBaru=' + Boolean(!hadDialog
+            && document.querySelector('[role="dialog"], [aria-modal="true"]')));
+        if (!hadDialog) await closeViewer();
+        return '';
       };
       // Catat klik Save/Download/More options apa adanya (tanpa
       // mencegahnya) supaya log membuktikan apakah klik user sampai
@@ -646,6 +794,14 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                       saveBlob(candidateBlob,
                         nameForType('muse-video', candidateBlob.type, 'muse-video.mp4'));
                       return;
+                    }
+                    if (!candidateMediaUrl && candidateExpectVideo) {
+                      const viewerSrc = await tryOpenViewerForVideo();
+                      if (viewerSrc) {
+                        try { await downloadMediaUrl(viewerSrc, true); }
+                        finally { await closeViewer(); }
+                        return;
+                      }
                     }
                     if (!candidateMediaUrl) {
                       throw new Error(candidateExpectVideo
