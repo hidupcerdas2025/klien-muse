@@ -3,6 +3,7 @@ import type {
   AppSettings,
   ExternalAgentKind,
   GroupMemberRole,
+  GroupProductionConfig,
   GroupSharedSkill,
   GroupWorkflowMode,
   ManagerSnapshot,
@@ -115,6 +116,14 @@ export interface MuseDesktopApi {
     autoChannels?: MemberKind[];
   }) => Promise<ManagerSnapshot>;
   retryGroupMessage: (groupId: string, messageId: string) => Promise<ManagerSnapshot>;
+  updateGroupProduction: (payload: {
+    groupId: string;
+    config: GroupProductionConfig;
+  }) => Promise<ManagerSnapshot>;
+  productionControl: (
+    groupId: string,
+    action: "start" | "pause" | "resume" | "stop"
+  ) => Promise<ManagerSnapshot>;
 
   upsertExternalAgent: (payload: {
     id?: string;
@@ -290,6 +299,8 @@ export function createNativeMuseApi(): MuseDesktopApi {
       invoke("startGroupNewTopic", groupId, keepSharedContext),
     sendGroupMessage: (payload) => invoke("sendGroupMessage", payload),
     retryGroupMessage: (groupId, messageId) => invoke("retryGroupMessage", groupId, messageId),
+    updateGroupProduction: (payload) => invoke("updateGroupProduction", payload),
+    productionControl: (groupId, action) => invoke("productionControl", groupId, action),
 
     upsertExternalAgent: (payload) => invoke("upsertExternalAgent", payload),
     deleteExternalAgent: (id) => invoke("deleteExternalAgent", id),

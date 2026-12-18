@@ -210,6 +210,44 @@ export interface GroupChatMessage {
   autoRoutedChannel?: string | null;
 }
 
+export interface GroupProductionConfig {
+  enabled: boolean;
+  scheduleEnabled: boolean;
+  startTime: string;
+  dailyTarget: number;
+  storyboardMember: MemberKey | null;
+  workerMembers: MemberKey[];
+  quotaThresholdPercent: number;
+  turnTimeoutMins: number;
+  maxAttemptsPerItem: number;
+  driveFolder: string;
+  storyboardTask: string;
+  videoTask: string;
+}
+
+export interface GroupProductionItem {
+  id: string;
+  label: string;
+  status: "pending" | "working" | "done" | "needs_check" | string;
+  worker: MemberKey | null;
+  link: string;
+  attempts: number;
+  note: string;
+}
+
+export interface GroupProductionState {
+  status: "idle" | "running" | "paused" | "stopped" | "done" | "needs_check" | string;
+  phase: "storyboard" | "production" | "done" | string;
+  runDate: string;
+  lastScheduledDate: string;
+  items: GroupProductionItem[];
+  currentItemId: string | null;
+  currentWorker: MemberKey | null;
+  lastProgress: string;
+  summary: string;
+  updatedAtMs: number;
+}
+
 export interface GroupChatRecord {
   id: string;
   name: string;
@@ -222,6 +260,8 @@ export interface GroupChatRecord {
   workflowMode: GroupWorkflowMode;
   maxRelayHops: number;
   threadBindings: GroupThreadBinding[];
+  productionConfig?: GroupProductionConfig;
+  productionState?: GroupProductionState;
 }
 
 export interface SiteAdapterConfig {

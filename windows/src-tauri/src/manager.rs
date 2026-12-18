@@ -6,7 +6,8 @@ use crate::crypto_backup::{
 };
 use crate::group_engine::{
   build_group_member_prompt, build_review_stage_instruction, evaluate_account_quota,
-  execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook, parse_at_mentions,
+  execute_local_cli_turn, execute_openai_api_turn, execute_plugin_webhook,
+  fill_production_template, next_worker_index, parse_at_mentions, parse_production_report,
   parse_skill_markdown, scan_local_skills_directory, serialize_skill_markdown,
   slugify_skill_name, summarize_latest_round, validate_custom_plugin_manifest, AccountQuotaEval,
   EligibleMember,
@@ -15,7 +16,8 @@ use crate::models::{
   ensure_builtin_plugins, generate_random_hex, generate_relay_e2ee_key, load_store,
   merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
   AccountPageError, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
-  GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupSharedSkill, ManagerSnapshot, MemberKey,
+  GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupProductionConfig, GroupProductionItem,
+  GroupProductionState, GroupSharedSkill, ManagerSnapshot, MemberKey,
   MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
   SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, UpdateState,
   WebDavConfig,
@@ -39,6 +41,7 @@ const SPLIT_HEADER_HEIGHT: f64 = 32.0;
 const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
 const MAX_WARM_VIEWS: usize = 8;
 const AUTO_ROUTE_COOLDOWN_MS: i64 = 45_000;
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
 
 struct WarmEntry {
   account_id: String,
@@ -77,6 +80,7 @@ struct InnerState {
   cooldown_until_ms: HashMap<String, i64>,
   last_assigned_ms: HashMap<String, i64>,
   sticky_channel_account: HashMap<String, MemberKey>,
+  production_loops: HashSet<String>,
   group_context_synced: HashMap<String, String>,
   downloads: Vec<DownloadItemRecord>,
   pending_dl_by_url: HashMap<String, VecDeque<(String, PathBuf)>>,
@@ -133,6 +137,7 @@ impl AppManager {
         cooldown_until_ms: HashMap::new(),
         last_assigned_ms: HashMap::new(),
         sticky_channel_account: HashMap::new(),
+        production_loops: HashSet::new(),
         group_context_synced: HashMap::new(),
         downloads: Vec::new(),
         pending_dl_by_url: HashMap::new(),
@@ -1103,6 +1108,16 @@ impl AppManager {
       }
     });
 
+    // Penjadwal Mode Produksi Otomatis (cek tiap 30 detik; hanya grup
+    // yang diaktifkan + dijadwalkan user yang bisa jalan).
+    let mgr_prod = Arc::clone(self);
+    let app_prod = app.clone();
+    tauri::async_runtime::spawn(async move {
+      loop {
+        mgr_prod.production_schedule_tick(&app_prod).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+      }
+    });
   }
 
   pub async fn perform_update_check(&self, app: &AppHandle, _silent: bool) -> ManagerSnapshot {
@@ -2118,6 +2133,8 @@ impl AppManager {
               workflow_mode: "parallel".into(),
               max_relay_hops: 2,
               thread_bindings: HashMap::new(),
+              production_config: GroupProductionConfig::default(),
+              production_state: GroupProductionState::default(),
             },
           );
           st.active_group_id = Some(gid);
@@ -2240,6 +2257,101 @@ impl AppManager {
         let mid = arg1.as_str().ok_or("缺少 messageId")?.to_string();
         let snap = self.retry_group_message(app, gid, mid).await?;
         Ok(serde_json::to_value(snap).unwrap())
+      }
+
+      "updateGroupProduction" => {
+        let gid = arg0.get("groupId").and_then(|v| v.as_str()).ok_or("缺少 groupId")?.to_string();
+        let cfg: GroupProductionConfig = serde_json::from_value(
+          arg0.get("config").cloned().unwrap_or(json!({})),
+        )
+        .map_err(|e| format!("Konfigurasi produksi tidak valid: {e}"))?;
+        {
+          let mut st = self.inner.lock().await;
+          let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let mut cfg = cfg;
+          cfg.daily_target = cfg.daily_target.clamp(1, 100);
+          cfg.quota_threshold_percent = cfg.quota_threshold_percent.clamp(1, 100);
+          cfg.turn_timeout_mins = cfg.turn_timeout_mins.clamp(1, 240);
+          cfg.max_attempts_per_item = cfg.max_attempts_per_item.clamp(1, 10);
+          if cfg.start_time.len() != 5 || !cfg.start_time.contains(':') {
+            cfg.start_time = "07:00".into();
+          }
+          // hanya anggota grup yang boleh jadi storyboard/pekerja
+          let members = g.members.clone();
+          if let Some(sb) = &cfg.storyboard_member {
+            if !members.contains(sb) {
+              cfg.storyboard_member = None;
+            }
+          }
+          cfg.worker_members.retain(|w| members.contains(w));
+          g.production_config = cfg;
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
+      }
+
+      "productionControl" => {
+        let gid = arg0.as_str().ok_or("缺少 groupId")?.to_string();
+        let action = arg1.as_str().unwrap_or("").to_string();
+        let (status, enabled) = {
+          let st = self.inner.lock().await;
+          let g = st.store.group_chats.iter().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          (g.production_state.status.clone(), g.production_config.enabled)
+        };
+        match action.as_str() {
+          "start" | "resume" => {
+            if !enabled {
+              return Err("Mode produksi belum diaktifkan di pengaturan produksi grup ini.".into());
+            }
+            if status == "running" {
+              return Err("Produksi sudah berjalan.".into());
+            }
+            let fresh = action == "start";
+            if !fresh {
+              // Lanjutkan sesudah perlu cek: item needs_check boleh dicoba
+              // lagi (percobaan direset) — keputusan eksplisit user.
+              let mut st = self.inner.lock().await;
+              if let Some(g) = st.store.group_chats.iter_mut().find(|x| x.id == gid) {
+                for it in g.production_state.items.iter_mut() {
+                  if it.status == "needs_check" {
+                    it.status = "pending".into();
+                    it.attempts = 0;
+                  }
+                }
+                if g.production_state.phase == "done" && !g.production_state.items.is_empty() {
+                  g.production_state.phase = "production".into();
+                }
+              }
+            }
+            let mgr = Arc::clone(self);
+            let app_c = app.clone();
+            let gid_c = gid.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr.run_production_loop(&app_c, &gid_c, fresh).await;
+            });
+          }
+          "pause" => {
+            let mut st = self.inner.lock().await;
+            if let Some(g) = st.store.group_chats.iter_mut().find(|x| x.id == gid) {
+              if g.production_state.status == "running" {
+                g.production_state.status = "paused".into();
+                g.production_state.summary =
+                  "Dijeda user. Giliran yang sedang berjalan diselesaikan dulu, antrean berhenti sesudahnya.".into();
+              }
+            }
+          }
+          "stop" => {
+            let mut st = self.inner.lock().await;
+            if let Some(g) = st.store.group_chats.iter_mut().find(|x| x.id == gid) {
+              g.production_state.status = "stopped".into();
+              g.production_state.current_item_id = None;
+              g.production_state.current_worker = None;
+              g.production_state.summary =
+                "Dihentikan user. Item yang belum selesai tetap tercatat; Mulai membuat run baru.".into();
+            }
+          }
+          _ => return Err("Aksi produksi tidak dikenal.".into()),
+        }
+        Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
 
       // ---- External Agents ----
@@ -3079,7 +3191,7 @@ impl AppManager {
         let raw_c = content.clone();
         tauri::async_runtime::spawn(async move {
           let _ = m_c
-            .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch)
+            .run_member_turn_with_failover(&a_c, &gid_c, member, &msg_id, &raw_c, None, 0, auto_ch, DEFAULT_TURN_TIMEOUT_SECS)
             .await;
         });
       }
@@ -3123,7 +3235,7 @@ impl AppManager {
     let app_c = app.clone();
     tauri::async_runtime::spawn(async move {
       let _ = mgr
-        .run_member_turn_with_failover(&app_c, &group_id, member, &message_id, &raw_content, None, 0, auto_ch)
+        .run_member_turn_with_failover(&app_c, &group_id, member, &message_id, &raw_content, None, 0, auto_ch, DEFAULT_TURN_TIMEOUT_SECS)
         .await;
     });
     Ok(snap)
@@ -3175,6 +3287,7 @@ impl AppManager {
         Some(&draft_instr),
         0,
         draft_job.2.clone(),
+        DEFAULT_TURN_TIMEOUT_SECS,
       )
       .await
     else {
@@ -3189,7 +3302,7 @@ impl AppManager {
     let mut critiques = Vec::new();
     for cj in crit_slice {
       if let Some((cm, cr)) = self
-        .run_member_turn_with_failover(app, group_id, cj.0.clone(), &cj.1, raw_content, Some(&crit_instr), 0, cj.2.clone())
+        .run_member_turn_with_failover(app, group_id, cj.0.clone(), &cj.1, raw_content, Some(&crit_instr), 0, cj.2.clone(), DEFAULT_TURN_TIMEOUT_SECS)
         .await
       {
         critiques.push((cm.alias, cr));
@@ -3199,7 +3312,7 @@ impl AppManager {
       if let Some(synth_job) = jobs.last() {
         let synth_instr = build_review_stage_instruction("synthesis", &draft_reply, &draft_m.alias, &critiques);
         let _ = self
-          .run_member_turn_with_failover(app, group_id, synth_job.0.clone(), &synth_job.1, raw_content, Some(&synth_instr), 0, synth_job.2.clone())
+          .run_member_turn_with_failover(app, group_id, synth_job.0.clone(), &synth_job.1, raw_content, Some(&synth_instr), 0, synth_job.2.clone(), DEFAULT_TURN_TIMEOUT_SECS)
           .await;
       }
     }
@@ -3216,9 +3329,10 @@ impl AppManager {
     stage_instr: Option<&str>,
     hop_depth: i32,
     auto_ch: Option<String>,
+    turn_timeout_secs: u64,
   ) -> Option<(EligibleMember, String)> {
     if let Some(reply) = self
-      .run_single_member_turn(app, group_id, &member, msg_id, raw_content, stage_instr, hop_depth)
+      .run_single_member_turn(app, group_id, &member, msg_id, raw_content, stage_instr, hop_depth, turn_timeout_secs)
       .await
     {
       let mut st = self.inner.lock().await;
@@ -3250,7 +3364,7 @@ impl AppManager {
     };
     self.persist_and_emit(app).await;
     if let Some(reply2) = self
-      .run_single_member_turn(app, group_id, &next_m, msg_id, raw_content, stage_instr, hop_depth)
+      .run_single_member_turn(app, group_id, &next_m, msg_id, raw_content, stage_instr, hop_depth, turn_timeout_secs)
       .await
     {
       return Some((next_m, reply2));
@@ -3268,6 +3382,7 @@ impl AppManager {
     raw_content: &str,
     stage_instr: Option<&str>,
     hop_depth: i32,
+    turn_timeout_secs: u64,
   ) -> Option<String> {
     let busy_key = member.key.key_id();
     {
@@ -3290,7 +3405,7 @@ impl AppManager {
     }
 
     let result = self
-      .execute_member_turn_inner(app, group_id, member, msg_id, raw_content, stage_instr, hop_depth)
+      .execute_member_turn_inner(app, group_id, member, msg_id, raw_content, stage_instr, hop_depth, turn_timeout_secs)
       .await;
 
     {
@@ -3318,6 +3433,7 @@ impl AppManager {
     raw_content: &str,
     stage_instr: Option<&str>,
     hop_depth: i32,
+    turn_timeout_secs: u64,
   ) -> Option<String> {
     let (prompts, fp, sync_key, ext_agent, adapter_overrides) = {
       let st = self.inner.lock().await;
@@ -3340,10 +3456,16 @@ impl AppManager {
         self.update_msg(app, group_id, msg_id, Some("error"), None, Some(Some("外部成员已被删除".into())), true).await;
         return None;
       };
-      let res = if ext.kind == "openai_api" {
-        execute_openai_api_turn(&ext, &prompts.system_prompt, &prompts.user_prompt, |_| {}).await
-      } else {
-        execute_local_cli_turn(&ext, &prompts.combined_web_prompt, |_| {}).await
+      let turn_fut = async {
+        if ext.kind == "openai_api" {
+          execute_openai_api_turn(&ext, &prompts.system_prompt, &prompts.user_prompt, |_| {}).await
+        } else {
+          execute_local_cli_turn(&ext, &prompts.combined_web_prompt, |_| {}).await
+        }
+      };
+      let res = match tokio::time::timeout(Duration::from_secs(turn_timeout_secs.max(10)), turn_fut).await {
+        Ok(r) => r,
+        Err(_) => Err("等待回复超时 (batas waktu giliran habis)".to_string()),
       };
       match res {
         Ok(reply) => {
@@ -3409,7 +3531,8 @@ impl AppManager {
     let poll_js = muse_scripts::build_group_poll_js(&adapter, &job_id, &member.alias);
     let mut last_real = String::new();
     let mut last_disp = String::new();
-    for _ in 0..400 {
+    let poll_rounds = ((turn_timeout_secs.max(10) * 1000) / 450).max(1);
+    for _ in 0..poll_rounds {
       tokio::time::sleep(Duration::from_millis(450)).await;
       let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
       let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
@@ -3443,6 +3566,588 @@ impl AppManager {
     }
     self.update_msg(app, group_id, msg_id, Some("error"), Some(String::new()), Some(Some("等待回复超时".into())), true).await;
     None
+  }
+
+  // ---- Mode Produksi Otomatis (mandor antrean) ----
+  // Satu loop per grup (kunci production_loops), satu pekerja aktif pada
+  // satu waktu. State persisten di GroupChatRecord.production_state.
+  // Folder Drive + STATUS bersama adalah sumber kebenaran; aplikasi tidak
+  // mengakses Drive, agen melapor dengan format baku yang di-parse di sini.
+
+  fn prod_today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+  }
+
+  fn prod_now_hhmm() -> String {
+    chrono::Local::now().format("%H:%M").to_string()
+  }
+
+  async fn prod_mutate<F>(&self, app: &AppHandle, group_id: &str, f: F)
+  where
+    F: FnOnce(&mut GroupChatRecord),
+  {
+    {
+      let mut st = self.inner.lock().await;
+      if let Some(g) = st.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        f(g);
+        g.production_state.updated_at_ms = now_ms();
+      }
+    }
+    self.persist_and_emit(app).await;
+  }
+
+  async fn prod_snapshot(&self, group_id: &str) -> Option<GroupChatRecord> {
+    let st = self.inner.lock().await;
+    st.store.group_chats.iter().find(|g| g.id == group_id).cloned()
+  }
+
+  fn prod_pin_progress(g: &mut GroupChatRecord, progress: &str) {
+    let p = progress.trim();
+    if p.is_empty() {
+      return;
+    }
+    g.production_state.last_progress = p.to_string();
+    if !g.shared_context.trim().is_empty() {
+      g.shared_context.push_str("\n\n");
+    }
+    g.shared_context.push_str(&format!("[Produksi] {p}"));
+    // konteks bersama yang diinjeksi ke prompt dibatasi 3.600 karakter;
+    // jaga ekornya saja supaya progres terbaru selalu ikut.
+    let total = g.shared_context.chars().count();
+    if total > 3400 {
+      g.shared_context = g.shared_context.chars().skip(total - 3400).collect();
+    }
+  }
+
+  async fn prod_append_summary(&self, app: &AppHandle, group_id: &str, text: &str) {
+    let text = text.to_string();
+    self
+      .prod_mutate(app, group_id, |g| {
+        g.production_state.summary = text.clone();
+        g.messages.push(GroupChatMessage {
+          id: uuid::Uuid::new_v4().to_string(),
+          role: "user".into(),
+          sender: None,
+          sender_name: "Produksi Otomatis".into(),
+          content: text,
+          created_at_ms: now_ms(),
+          status: "done".into(),
+          targets: vec![],
+          error: None,
+          stage_label: Some("Produksi".into()),
+          hop_depth: 0,
+          auto_routed_channel: None,
+        });
+      })
+      .await;
+  }
+
+  /// Kirim satu tugas ke satu anggota dan TUNGGU balasannya (beda dari
+  /// send_group_message yang spawn paralel). Inilah kunci anti-dobel:
+  /// loop produksi hanya lanjut sesudah giliran ini selesai/gagal.
+  async fn prod_dispatch_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member: &EligibleMember,
+    content: &str,
+    stage_label: &str,
+    turn_timeout_secs: u64,
+  ) -> Option<String> {
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    {
+      let mut st = self.inner.lock().await;
+      let g = st.store.group_chats.iter_mut().find(|g| g.id == group_id)?;
+      let ts = now_ms();
+      g.messages.push(GroupChatMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: "user".into(),
+        sender: None,
+        sender_name: "Produksi Otomatis".into(),
+        content: content.to_string(),
+        created_at_ms: ts,
+        status: "done".into(),
+        targets: vec![member.key.clone()],
+        error: None,
+        stage_label: Some(stage_label.to_string()),
+        hop_depth: 0,
+        auto_routed_channel: None,
+      });
+      g.messages.push(GroupChatMessage {
+        id: msg_id.clone(),
+        role: "assistant".into(),
+        sender: Some(member.key.clone()),
+        sender_name: member.alias.clone(),
+        content: String::new(),
+        created_at_ms: ts + 1,
+        status: "queued".into(),
+        targets: vec![],
+        error: None,
+        stage_label: Some(stage_label.to_string()),
+        hop_depth: 0,
+        auto_routed_channel: None,
+      });
+    }
+    self.persist_and_emit(app).await;
+    self
+      .run_single_member_turn(app, group_id, member, &msg_id, content, None, 0, turn_timeout_secs)
+      .await
+  }
+
+  fn prod_eligible(st: &InnerState, group: &GroupChatRecord, key: &MemberKey) -> Option<EligibleMember> {
+    Self::eligible_members_locked(st, group).into_iter().find(|m| &m.key == key)
+  }
+
+  async fn run_production_loop(self: &Arc<Self>, app: &AppHandle, group_id: &str, fresh: bool) {
+    {
+      let mut st = self.inner.lock().await;
+      if st.production_loops.contains(group_id) {
+        return;
+      }
+      st.production_loops.insert(group_id.to_string());
+    }
+    self.run_production_inner(app, group_id, fresh).await;
+    let mut st = self.inner.lock().await;
+    st.production_loops.remove(group_id);
+  }
+
+  async fn run_production_inner(self: &Arc<Self>, app: &AppHandle, group_id: &str, fresh: bool) {
+    let Some(group) = self.prod_snapshot(group_id).await else { return };
+    let cfg = group.production_config.clone();
+    if !cfg.enabled {
+      return;
+    }
+    let target = cfg.daily_target.clamp(1, 100);
+    let timeout_secs = (cfg.turn_timeout_mins.clamp(1, 240) as u64) * 60;
+    let folder = if cfg.drive_folder.trim().is_empty() {
+      "folder Drive bersama produksi".to_string()
+    } else {
+      cfg.drive_folder.trim().to_string()
+    };
+
+    if fresh {
+      self
+        .prod_mutate(app, group_id, |g| {
+          g.production_state = GroupProductionState {
+            status: "running".into(),
+            phase: "storyboard".into(),
+            run_date: Self::prod_today(),
+            last_scheduled_date: g.production_state.last_scheduled_date.clone(),
+            items: vec![],
+            current_item_id: None,
+            current_worker: None,
+            last_progress: String::new(),
+            summary: String::new(),
+            updated_at_ms: now_ms(),
+          };
+        })
+        .await;
+    } else {
+      self
+        .prod_mutate(app, group_id, |g| {
+          g.production_state.status = "running".into();
+          if g.production_state.run_date.is_empty() {
+            g.production_state.run_date = Self::prod_today();
+          }
+          // item yang tertinggal "working" sesudah restart/jeda tidak
+          // diulang diam-diam: kembalikan pending, prompt anti-dobel
+          // menyuruh pekerja mengecek folder/STATUS dulu.
+          for it in g.production_state.items.iter_mut() {
+            if it.status == "working" {
+              it.status = "pending".into();
+              it.note = "dilanjutkan sesudah jeda/restart — cek folder dulu".into();
+            }
+          }
+        })
+        .await;
+    }
+
+    // ---- Tahap storyboard ----
+    let phase = self
+      .prod_snapshot(group_id)
+      .await
+      .map(|g| g.production_state.phase)
+      .unwrap_or_default();
+    if phase == "storyboard" {
+      let sb_key = cfg
+        .storyboard_member
+        .clone()
+        .or_else(|| cfg.worker_members.first().cloned());
+      let Some(sb_key) = sb_key else {
+        self.prod_needs_check(app, group_id, "Akun storyboard belum dipilih di pengaturan produksi.").await;
+        return;
+      };
+      let member = {
+        let st = self.inner.lock().await;
+        let Some(g) = st.store.group_chats.iter().find(|g| g.id == group_id) else { return };
+        Self::prod_eligible(&st, g, &sb_key)
+      };
+      let Some(member) = member else {
+        self.prod_needs_check(app, group_id, "Akun storyboard tidak tersedia (logout/error/bukan anggota grup).").await;
+        return;
+      };
+      let template = if cfg.storyboard_task.trim().is_empty() {
+        "Riset topik hari ini, lalu buat {target} storyboard video. Upload tiap storyboard ke Google Drive bersama {folder} subfolder 02-siap-produksi dan perbarui STATUS bersama di folder itu.".to_string()
+      } else {
+        cfg.storyboard_task.clone()
+      };
+      let task = fill_production_template(&template, "", 0, target, &folder, "");
+      let prompt = format!(
+        "{task}\n\nLaporkan hasilmu di grup ini dengan format baku persis seperti ini (satu baris ITEM per storyboard):\nPROGRES: <ringkasan singkat>\nITEM: <nama item 1>\nITEM: <nama item 2>\nSTATUS: selesai\nBERIKUTNYA: <langkah berikutnya>\nBila gagal atau tidak jelas, tulis STATUS: gagal atau STATUS: perlu cek dan jelaskan di baris PROGRES."
+      );
+      self
+        .prod_mutate(app, group_id, |g| {
+          g.production_state.current_worker = Some(member.key.clone());
+          g.production_state.current_item_id = None;
+        })
+        .await;
+      let reply = self
+        .prod_dispatch_turn(app, group_id, &member, &prompt, "Storyboard", timeout_secs)
+        .await;
+      if !self.prod_still_running(group_id).await {
+        return;
+      }
+      let Some(reply) = reply else {
+        self
+          .prod_needs_check(app, group_id, "Tahap storyboard gagal/timeout. Cek folder Drive & STATUS bersama, lalu tekan Lanjutkan untuk mencoba lagi atau Mulai untuk run baru.")
+          .await;
+        return;
+      };
+      let report = parse_production_report(&reply);
+      if matches!(report.status.as_deref(), Some("failed") | Some("needs_check")) {
+        let msg = format!(
+          "Tahap storyboard melaporkan {}. PROGRES: {}",
+          report.status.clone().unwrap_or_default(),
+          report.progress
+        );
+        self.prod_needs_check(app, group_id, &msg).await;
+        return;
+      }
+      let mut labels: Vec<String> = report.items.into_iter().take(target as usize).collect();
+      if labels.is_empty() {
+        // Laporan tanpa daftar ITEM: antrean generik, pekerja mengambil
+        // bahan berikutnya dari folder siap-produksi.
+        labels = (1..=target).map(|i| format!("item-{i:02}")).collect();
+      }
+      let progress = report.progress.clone();
+      self
+        .prod_mutate(app, group_id, |g| {
+          Self::prod_pin_progress(g, &progress);
+          g.production_state.items = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| GroupProductionItem {
+              id: format!("item-{}", i + 1),
+              label: label.clone(),
+              status: "pending".into(),
+              worker: None,
+              link: String::new(),
+              attempts: 0,
+              note: String::new(),
+            })
+            .collect();
+          g.production_state.phase = "production".into();
+          g.production_state.current_worker = None;
+        })
+        .await;
+    }
+
+    // ---- Tahap produksi per item, bergiliran satu per satu ----
+    let mut last_worker_idx: i32 = -1;
+    loop {
+      if !self.prod_still_running(group_id).await {
+        return;
+      }
+      let Some(group) = self.prod_snapshot(group_id).await else { return };
+      let state = &group.production_state;
+      let Some(item) = state
+        .items
+        .iter()
+        .find(|i| i.status == "pending" || i.status == "working")
+        .cloned()
+      else {
+        let done = state.items.iter().filter(|i| i.status == "done").count();
+        let total = state.items.len();
+        let links: Vec<String> = state
+          .items
+          .iter()
+          .filter(|i| i.status == "done")
+          .map(|i| format!("- {}: {}", i.label, i.link))
+          .collect();
+        self
+          .prod_mutate(app, group_id, |g| {
+            g.production_state.status = "done".into();
+            g.production_state.phase = "done".into();
+            g.production_state.current_item_id = None;
+            g.production_state.current_worker = None;
+          })
+          .await;
+        self
+          .prod_append_summary(
+            app,
+            group_id,
+            &format!(
+              "Produksi selesai: {done}/{total} video.\n{}",
+              links.join("\n")
+            ),
+          )
+          .await;
+        return;
+      };
+      if item.attempts >= cfg.max_attempts_per_item.clamp(1, 10) {
+        let label = item.label.clone();
+        self
+          .prod_mutate(app, group_id, |g| {
+            if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item.id) {
+              it.status = "needs_check".into();
+            }
+          })
+          .await;
+        self
+          .prod_needs_check(
+            app,
+            group_id,
+            &format!("Item \"{label}\" sudah dicoba {} kali tanpa laporan selesai. Cek folder Drive/STATUS, lalu tekan Lanjutkan bila aman diteruskan.", item.attempts),
+          )
+          .await;
+        return;
+      }
+
+      // Pilih pekerja berikutnya dalam rotasi; lewati yang kuotanya
+      // melewati ambang estafet atau habis.
+      let workers = &cfg.worker_members;
+      if workers.is_empty() {
+        self.prod_needs_check(app, group_id, "Daftar akun pekerja kosong di pengaturan produksi.").await;
+        return;
+      }
+      let mut excluded: Vec<usize> = Vec::new();
+      let picked = {
+        let st = self.inner.lock().await;
+        let Some(g) = st.store.group_chats.iter().find(|g| g.id == group_id) else { return };
+        let mut found: Option<(usize, EligibleMember)> = None;
+        for _ in 0..workers.len() {
+          let idx = next_worker_index(workers.len(), last_worker_idx, &excluded);
+          if idx < 0 {
+            break;
+          }
+          let key = &workers[idx as usize];
+          let over_quota = if key.kind == "muse" {
+            match st.store.accounts.iter().find(|a| a.id == key.id) {
+              Some(acc) => {
+                let ev = evaluate_account_quota(acc);
+                ev.depleted || ev.effective_used_percent > cfg.quota_threshold_percent.clamp(1, 100)
+              }
+              None => true,
+            }
+          } else {
+            false
+          };
+          if over_quota {
+            excluded.push(idx as usize);
+            continue;
+          }
+          match Self::prod_eligible(&st, g, key) {
+            Some(m) => {
+              found = Some((idx as usize, m));
+              break;
+            }
+            None => excluded.push(idx as usize),
+          }
+        }
+        found
+      };
+      let Some((worker_idx, member)) = picked else {
+        self
+          .prod_needs_check(
+            app,
+            group_id,
+            "Semua akun pekerja melewati ambang kuota estafet, habis, atau tidak tersedia. Antrean berhenti di sini (tidak ada item yang dikerjakan dobel); tekan Lanjutkan sesudah kuota pulih.",
+          )
+          .await;
+        return;
+      };
+      last_worker_idx = worker_idx as i32;
+
+      let nomor = group
+        .production_state
+        .items
+        .iter()
+        .position(|i| i.id == item.id)
+        .map(|p| p as i32 + 1)
+        .unwrap_or(1);
+      let template = if cfg.video_task.trim().is_empty() {
+        "Ambil bahan {item} (nomor {nomor} dari {target}) dari Google Drive bersama {folder} subfolder 02-siap-produksi. Pindahkan bahan ke 03-sedang-dikerjakan sebelum mulai, buat videonya, upload hasil ke 04-hasil, pindahkan bahan ke 05-selesai, dan perbarui STATUS bersama.".to_string()
+      } else {
+        cfg.video_task.clone()
+      };
+      let last_progress = group.production_state.last_progress.clone();
+      let task = fill_production_template(&template, &item.label, nomor, target, &folder, &last_progress);
+      let prompt = format!(
+        "{task}\n\nPENTING anti-dobel: sebelum mengerjakan, cek STATUS bersama dan isi folder {folder}. Bila item ini sudah dikerjakan akun lain (ada di 03-sedang-dikerjakan) atau hasilnya sudah ada di 04-hasil/05-selesai, JANGAN buat ulang — laporkan STATUS: selesai dengan LINK hasil yang sudah ada, atau STATUS: perlu cek bila tidak jelas.\nProgres terakhir: {last_progress}\n\nLaporkan hasilmu di grup ini dengan format baku persis seperti ini:\nPROGRES: <ringkasan singkat>\nSTATUS: selesai\nLINK: <link Google Drive hasil video>\nBERIKUTNYA: <item berikutnya>\nBila belum selesai tulis STATUS: lanjut, bila gagal STATUS: gagal, bila tidak jelas STATUS: perlu cek."
+      );
+
+      let item_id = item.id.clone();
+      self
+        .prod_mutate(app, group_id, |g| {
+          if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+            it.status = "working".into();
+            it.worker = Some(member.key.clone());
+            it.attempts += 1;
+          }
+          g.production_state.current_item_id = Some(item_id.clone());
+          g.production_state.current_worker = Some(member.key.clone());
+        })
+        .await;
+
+      let reply = self
+        .prod_dispatch_turn(app, group_id, &member, &prompt, "Produksi", timeout_secs)
+        .await;
+      if !self.prod_still_running(group_id).await {
+        // Jeda/berhenti ditekan saat giliran berjalan: hasil giliran ini
+        // tetap dicatat di bawah sebelum loop berhenti di putaran berikut.
+        // (status paused/stopped tidak ditimpa)
+      }
+      let Some(reply) = reply else {
+        // Gagal/timeout: item kembali pending dan diestafetkan ke pekerja
+        // berikutnya; prompt anti-dobel menjaga dari pengerjaan ulang.
+        self
+          .prod_mutate(app, group_id, |g| {
+            if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+              it.status = "pending".into();
+              it.note = "giliran gagal/timeout — diestafetkan".into();
+            }
+            g.production_state.current_item_id = None;
+            g.production_state.current_worker = None;
+          })
+          .await;
+        continue;
+      };
+      let report = parse_production_report(&reply);
+      let progress = report.progress.clone();
+      match report.status.as_deref() {
+        Some("done") => {
+          let Some(link) = report.link.clone() else {
+            self
+              .prod_mutate(app, group_id, |g| {
+                Self::prod_pin_progress(g, &progress);
+                if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+                  it.status = "needs_check".into();
+                  it.note = "laporan selesai tanpa link Drive".into();
+                }
+              })
+              .await;
+            self
+              .prod_needs_check(app, group_id, "Ada laporan STATUS: selesai tanpa LINK Drive. Item ditandai perlu cek, tidak diulang diam-diam.")
+              .await;
+            return;
+          };
+          self
+            .prod_mutate(app, group_id, |g| {
+              Self::prod_pin_progress(g, &progress);
+              if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+                it.status = "done".into();
+                it.link = link;
+                it.note = String::new();
+              }
+              g.production_state.current_item_id = None;
+              g.production_state.current_worker = None;
+            })
+            .await;
+        }
+        Some("needs_check") => {
+          self
+            .prod_mutate(app, group_id, |g| {
+              Self::prod_pin_progress(g, &progress);
+              if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+                it.status = "needs_check".into();
+                it.note = progress.clone();
+              }
+            })
+            .await;
+          self
+            .prod_needs_check(app, group_id, &format!("Pekerja melaporkan perlu cek. PROGRES: {progress}"))
+            .await;
+          return;
+        }
+        _ => {
+          // lanjut / gagal / tanpa status baku: estafet ke pekerja berikut.
+          self
+            .prod_mutate(app, group_id, |g| {
+              Self::prod_pin_progress(g, &progress);
+              if let Some(it) = g.production_state.items.iter_mut().find(|i| i.id == item_id) {
+                it.status = "pending".into();
+                it.note = match report.status.as_deref() {
+                  Some("failed") => "laporan gagal — diestafetkan".into(),
+                  Some("continue") => "belum selesai — diestafetkan".into(),
+                  _ => "laporan tanpa STATUS baku — diestafetkan".into(),
+                };
+              }
+              g.production_state.current_item_id = None;
+              g.production_state.current_worker = None;
+            })
+            .await;
+        }
+      }
+    }
+  }
+
+  async fn prod_still_running(&self, group_id: &str) -> bool {
+    let st = self.inner.lock().await;
+    st.store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .map(|g| g.production_state.status == "running")
+      .unwrap_or(false)
+  }
+
+  async fn prod_needs_check(&self, app: &AppHandle, group_id: &str, message: &str) {
+    self
+      .prod_mutate(app, group_id, |g| {
+        g.production_state.status = "needs_check".into();
+        g.production_state.current_item_id = None;
+        g.production_state.current_worker = None;
+      })
+      .await;
+    self
+      .prod_append_summary(app, group_id, &format!("Produksi berhenti — perlu cek: {message}"))
+      .await;
+  }
+
+  /// Penjadwal harian: dipanggil berkala dari run_startup_tasks.
+  async fn production_schedule_tick(self: &Arc<Self>, app: &AppHandle) {
+    let today = Self::prod_today();
+    let now_hhmm = Self::prod_now_hhmm();
+    let due: Vec<String> = {
+      let st = self.inner.lock().await;
+      st.store
+        .group_chats
+        .iter()
+        .filter(|g| {
+          let c = &g.production_config;
+          c.enabled
+            && c.schedule_enabled
+            && now_hhmm >= c.start_time
+            && g.production_state.last_scheduled_date != today
+            && g.production_state.status != "running"
+            && g.production_state.status != "paused"
+            && !st.production_loops.contains(&g.id)
+        })
+        .map(|g| g.id.clone())
+        .collect()
+    };
+    for gid in due {
+      self
+        .prod_mutate(app, &gid, |g| {
+          g.production_state.last_scheduled_date = today.clone();
+        })
+        .await;
+      let mgr = Arc::clone(self);
+      let app_c = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr.run_production_loop(&app_c, &gid, true).await;
+      });
+    }
   }
 
   pub async fn set_relay_state(&self, app: &AppHandle, next: RelayState) {

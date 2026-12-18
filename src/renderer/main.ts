@@ -6,6 +6,7 @@ import type {
   DownloadItemRecord,
   ExternalAgentKind,
   GroupChatRecord,
+  GroupProductionConfig,
   GroupSharedSkill,
   GroupWorkflowMode,
   LanguageMode,
@@ -385,6 +386,11 @@ type ModalState =
       sharedContext: string;
       sharedSkills: GroupSharedSkill[];
       memberRoles: Record<string, string>;
+    }
+  | {
+      kind: "group_production";
+      groupId: string;
+      config: GroupProductionConfig;
     }
   | {
       kind: "skill_editor";
@@ -1448,6 +1454,89 @@ function renderAccountsStage(): string {
   `;
 }
 
+function defaultProductionConfig(): GroupProductionConfig {
+  return {
+    enabled: false,
+    scheduleEnabled: false,
+    startTime: "07:00",
+    dailyTarget: 5,
+    storyboardMember: null,
+    workerMembers: [],
+    quotaThresholdPercent: 92,
+    turnTimeoutMins: 30,
+    maxAttemptsPerItem: 3,
+    driveFolder: "",
+    storyboardTask: "",
+    videoTask: "",
+  };
+}
+
+function renderProductionBar(g: GroupChatRecord): string {
+  const cfg = g.productionConfig || defaultProductionConfig();
+  const st = g.productionState;
+  const status = st?.status || "idle";
+  const done = st?.items.filter((i) => i.status === "done").length || 0;
+  const total = st?.items.length || 0;
+  const statusLabel =
+    status === "running"
+      ? tri("生产中", "Running", "Berjalan")
+      : status === "paused"
+        ? tri("已暂停", "Paused", "Dijeda")
+        : status === "needs_check"
+          ? tri("需要检查", "Needs check", "Perlu cek")
+          : status === "done"
+            ? tri("已完成", "Done", "Selesai")
+            : status === "stopped"
+              ? tri("已停止", "Stopped", "Berhenti")
+              : tri("待命", "Idle", "Siaga");
+  const phaseLabel =
+    st?.phase === "production"
+      ? tri("制作视频", "Producing", "Produksi video")
+      : st?.phase === "done"
+        ? tri("完成", "Finished", "Tuntas")
+        : tri("分镜", "Storyboard", "Storyboard");
+  const current = st?.items.find((i) => i.id === st.currentItemId);
+  const workerName = st?.currentWorker ? resolveMemberName(st.currentWorker) : "";
+  return `
+    <div class="workflow-bar production-bar">
+      <span style="color:var(--text-sub);font-weight:650">${tri("自动生产", "Auto Production", "Produksi Otomatis")}</span>
+      <span class="badge ${status === "running" ? "ok" : status === "needs_check" ? "danger" : "muted"}">${statusLabel}</span>
+      ${
+        cfg.enabled
+          ? `<span class="hint-text">${phaseLabel}${total ? ` · ${done}/${total}` : ""}${current ? ` · ${esc(current.label)}` : ""}${workerName ? ` · ${esc(workerName)}` : ""}${cfg.scheduleEnabled ? ` · ${esc(cfg.startTime)}` : ""}</span>`
+          : `<span class="hint-text">${tri("未启用", "Off — enable it in production settings", "Mati — aktifkan di pengaturan produksi")}</span>`
+      }
+      <div class="spacer"></div>
+      ${
+        status === "running"
+          ? `<button class="btn xs" data-prod-action="pause">${tri("暂停", "Pause", "Jeda")}</button>
+             <button class="btn xs" data-prod-action="stop">${tri("停止", "Stop", "Berhenti")}</button>`
+          : status === "paused" || status === "needs_check"
+            ? `<button class="btn xs primary" data-prod-action="resume">${tri("继续", "Resume", "Lanjutkan")}</button>
+               <button class="btn xs" data-prod-action="start">${tri("重新开始", "Start new run", "Mulai run baru")}</button>
+               <button class="btn xs" data-prod-action="stop">${tri("停止", "Stop", "Berhenti")}</button>`
+            : `<button class="btn xs primary" data-prod-action="start" ${cfg.enabled ? "" : "disabled"}>${tri("现在开始", "Start now", "Mulai sekarang")}</button>`
+      }
+      <button class="btn xs" id="btn-group-production">${tri("生产设置", "Production settings", "Pengaturan produksi")}</button>
+    </div>
+    ${
+      st?.summary
+        ? `<div class="production-summary">${esc(st.summary)}</div>`
+        : ""
+    }
+    ${
+      total
+        ? `<div class="production-items">${st!.items
+            .map(
+              (i) =>
+                `<span class="badge ${i.status === "done" ? "ok" : i.status === "needs_check" ? "danger" : i.status === "working" ? "warn" : "muted"}" title="${esc(i.note || i.link || "")}">${esc(i.label)}${i.status === "done" && i.link ? ` ✓` : ""}</span>`
+            )
+            .join(" ")}</div>`
+        : ""
+    }
+  `;
+}
+
 function renderGroupStage(): string {
   const g = getActiveGroup();
   if (!g || !snapshot) {
@@ -1557,6 +1646,8 @@ function renderGroupStage(): string {
             ${ICO.shield} ${t("groupIsolateMem", languagePref)}
           </button>
         </div>
+
+        ${renderProductionBar(g)}
 
         <div class="chat-feed" id="chat-feed">${messagesHtml}</div>
 
@@ -2515,6 +2606,92 @@ function renderModal(): string {
           <div class="modal-foot">
             <button class="btn" id="btn-cancel-modal">关闭</button>
             <button class="btn primary" id="btn-submit-prompt">${modal.editingId ? "保存修改" : "添加指令"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "group_production") {
+    const pm = modal;
+    const grp = snapshot.groupChats.find((x) => x.id === pm.groupId);
+    const members = (grp?.members || []).map((m) => ({ key: m, name: resolveMemberName(m) }));
+    const cfg = pm.config;
+    const sbId = cfg.storyboardMember ? memberId(cfg.storyboardMember) : "";
+    return `
+      <div class="${modalBackdropCls}" id="modal-backdrop">
+        <div class="${modalBoxCls}" style="max-width:640px">
+          <div class="modal-head">
+            <span>${tri("自动生产设置", "Auto Production Settings", "Pengaturan Produksi Otomatis")}</span>
+            <button class="icon-op" id="btn-close-modal">${ICO.close}</button>
+          </div>
+          <div class="modal-body" style="gap:12px;max-height:72vh;overflow:auto">
+            <div class="hint-text" style="line-height:1.55">${tri(
+              "每个账号必须先连接自己的 Google Drive，共享生产文件夹需以“编辑者”分享给每个账号的 Google 邮箱。应用不直接访问 Drive，由各账号通过自己的连接器操作并按固定格式汇报。",
+              "Each account must first connect its own Google Drive, and the shared production folder must be shared as Editor to each account's Google email. The app never touches Drive directly; agents do, via their own connector, and report in a fixed format.",
+              "Tiap akun wajib terhubung ke Google Drive-nya sendiri dulu, dan folder produksi bersama dibagikan sebagai Editor ke email Google tiap akun. Aplikasi tidak mengakses Drive langsung; agen yang melakukannya lewat konektor masing-masing dan melapor format baku."
+            )}</div>
+            <label class="member-check-item">
+              <input type="checkbox" id="m-prod-enabled" ${cfg.enabled ? "checked" : ""} />
+              <span>${tri("启用自动生产", "Enable auto production", "Aktifkan mode produksi otomatis")}</span>
+            </label>
+            <div class="field-row" style="gap:10px;flex-wrap:wrap">
+              <label class="member-check-item">
+                <input type="checkbox" id="m-prod-schedule" ${cfg.scheduleEnabled ? "checked" : ""} />
+                <span>${tri("每天定时开始", "Start daily at", "Mulai harian jam")}</span>
+              </label>
+              <input id="m-prod-start-time" class="input" type="time" value="${esc(cfg.startTime)}" style="width:120px" />
+              <label>${tri("每日目标", "Daily target", "Target per hari")}</label>
+              <input id="m-prod-target" class="input" type="number" min="1" max="100" value="${cfg.dailyTarget}" style="width:80px" />
+            </div>
+            <div class="field">
+              <label>${tri("分镜账号", "Storyboard account", "Akun storyboard")}</label>
+              <select id="m-prod-storyboard" class="select">
+                <option value="">${tri("（第一个工人账号）", "(first worker account)", "(akun pekerja pertama)")}</option>
+                ${members
+                  .map(
+                    (m) =>
+                      `<option value="${esc(memberId(m.key))}" ${memberId(m.key) === sbId ? "selected" : ""}>${esc(m.name)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label>${tri("工人账号（按顺序轮流，一次一个）", "Worker accounts (rotate in order, one at a time)", "Akun pekerja (bergiliran urut, satu per satu)")}</label>
+              <div class="member-check-list">
+                ${members
+                  .map((m) => {
+                    const mid = memberId(m.key);
+                    const checked = cfg.workerMembers.some((w) => memberId(w) === mid);
+                    return `<label class="member-check-item"><input type="checkbox" data-prod-worker="${esc(mid)}" ${checked ? "checked" : ""} /><span>${esc(m.name)}</span></label>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+            <div class="field-row" style="gap:10px;flex-wrap:wrap">
+              <label>${tri("额度接力阈值 %", "Quota relay threshold %", "Ambang kuota estafet %")}</label>
+              <input id="m-prod-quota" class="input" type="number" min="1" max="100" value="${cfg.quotaThresholdPercent}" style="width:80px" />
+              <label>${tri("单轮上限（分钟）", "Turn limit (minutes)", "Batas satu giliran (menit)")}</label>
+              <input id="m-prod-timeout" class="input" type="number" min="1" max="240" value="${cfg.turnTimeoutMins}" style="width:80px" />
+              <label>${tri("每项最多尝试", "Max attempts per item", "Maks percobaan per item")}</label>
+              <input id="m-prod-attempts" class="input" type="number" min="1" max="10" value="${cfg.maxAttemptsPerItem}" style="width:70px" />
+            </div>
+            <div class="field">
+              <label>${tri("共享 Drive 文件夹（名称或链接）", "Shared Drive folder (name or link)", "Folder Drive bersama (nama atau link)")}</label>
+              <input id="m-prod-folder" class="input" placeholder="Produksi Video / https://drive.google.com/..." value="${esc(cfg.driveFolder)}" />
+            </div>
+            <div class="field">
+              <label>${tri("分镜任务模板", "Storyboard task template", "Template tugas storyboard")}</label>
+              <textarea id="m-prod-sb-task" class="input" rows="3" placeholder="${esc(tri("留空用默认。占位符 {target} {folder}", "Empty = default. Placeholders {target} {folder}", "Kosong = bawaan. Placeholder {target} {folder}"))}">${esc(cfg.storyboardTask)}</textarea>
+            </div>
+            <div class="field">
+              <label>${tri("视频任务模板", "Video task template", "Template tugas video")}</label>
+              <textarea id="m-prod-video-task" class="input" rows="3" placeholder="${esc(tri("留空用默认。占位符 {item} {nomor} {target} {folder} {progres}", "Empty = default. Placeholders {item} {nomor} {target} {folder} {progres}", "Kosong = bawaan. Placeholder {item} {nomor} {target} {folder} {progres}"))}">${esc(cfg.videoTask)}</textarea>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" id="btn-cancel-modal">${tri("取消", "Cancel", "Batal")}</button>
+            <button class="btn primary" id="btn-submit-production">${tri("保存", "Save", "Simpan")}</button>
           </div>
         </div>
       </div>
@@ -3812,6 +3989,63 @@ function bindEvents(): void {
       sharedSkills: g.sharedSkills.map((s) => ({ ...s })),
       memberRoles: roles,
     });
+  });
+
+  document.getElementById("btn-group-production")?.addEventListener("click", () => {
+    const g = getActiveGroup();
+    if (!g) return;
+    void openModal({
+      kind: "group_production",
+      groupId: g.id,
+      config: { ...defaultProductionConfig(), ...(g.productionConfig || {}) },
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-prod-action]").forEach((el) => {
+    el.onclick = () => {
+      const g = getActiveGroup();
+      if (!g) return;
+      const action = el.dataset.prodAction as "start" | "pause" | "resume" | "stop";
+      void runAction(() => api.productionControl(g.id, action));
+    };
+  });
+
+  document.getElementById("btn-submit-production")?.addEventListener("click", () => {
+    if (!modal || modal.kind !== "group_production") return;
+    const gid = modal.groupId;
+    const val = (id: string) =>
+      (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null)
+        ?.value ?? "";
+    const checked = (id: string) =>
+      Boolean((document.getElementById(id) as HTMLInputElement | null)?.checked);
+    const parseMember = (raw: string): MemberKey | null => {
+      const idx = raw.indexOf(":");
+      if (idx < 0) return null;
+      return { kind: raw.slice(0, idx) as MemberKind, id: raw.slice(idx + 1) };
+    };
+    const workers = Array.from(
+      document.querySelectorAll<HTMLInputElement>("[data-prod-worker]:checked")
+    )
+      .map((el) => parseMember(el.dataset.prodWorker || ""))
+      .filter((m): m is MemberKey => Boolean(m));
+    const config: GroupProductionConfig = {
+      enabled: checked("m-prod-enabled"),
+      scheduleEnabled: checked("m-prod-schedule"),
+      startTime: val("m-prod-start-time") || "07:00",
+      dailyTarget: Number(val("m-prod-target")) || 5,
+      storyboardMember: parseMember(val("m-prod-storyboard")),
+      workerMembers: workers,
+      quotaThresholdPercent: Number(val("m-prod-quota")) || 92,
+      turnTimeoutMins: Number(val("m-prod-timeout")) || 30,
+      maxAttemptsPerItem: Number(val("m-prod-attempts")) || 3,
+      driveFolder: val("m-prod-folder").trim(),
+      storyboardTask: val("m-prod-sb-task").trim(),
+      videoTask: val("m-prod-video-task").trim(),
+    };
+    void (async () => {
+      const ok = await runAction(() => api.updateGroupProduction({ groupId: gid, config }));
+      if (ok) await openModal(null);
+    })();
   });
 
   document.getElementById("btn-group-pin-round")?.addEventListener("click", () => {
