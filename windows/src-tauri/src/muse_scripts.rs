@@ -229,6 +229,16 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       const mediaUrlIndex = new Map();
       const siteVideoBlobs = [];
       let candidateFileBase = '';
+      // Log 11:41 UTC: indeks URL halaman kosong, nama berkas
+      // kandidat tidak ada (tombol View hanya di penampil), tetapi
+      // ada 8 blob video tertangkap tanpa metadata terikat pesan.
+      // Blob kini didaftarkan dengan urutan buat, ukuran, tipe,
+      // asal fetch/respons, nama berkas asal, dan metadata probe
+      // (durasi/dimensi), lalu diikat ke thumbnail pesan yang
+      // di-Save. Ambigu tetap berhenti bersuara.
+      let candidateThumbInfo = null;
+      let siteVideoBlobSeq = 0;
+      const shimStartedAt = Date.now();
       let internalFetchDepth = 0;
       const schemeHost = (u) => {
         try { const x = new URL(String(u || ''), location.href); return x.protocol + '//' + (x.hostname || ''); }
@@ -686,6 +696,68 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
               && !isHatchAvatarMedia(m)) || null;
           }
         } catch (_) {}
+        // Identitas thumbnail pesan untuk mengikat blob video:
+        // urutannya di antara thumbnail video DOM, lencana durasi
+        // wadah pesannya, dan rasio tampil/alami thumbnail.
+        candidateThumbInfo = null;
+        try {
+          if (candidateThumbEl) {
+            const badgeOf = (img) => {
+              let n = img;
+              for (let i = 0; n && i < 6; i++) {
+                try {
+                  const r = n.getBoundingClientRect();
+                  if (vh > 0 && r.height > vh * 1.2) break;
+                  const m = /(?:^|\s)(\d{1,2}):(\d{2})(?!\s*(?:AM|PM))(?:\s|$)/i
+                    .exec(String(n.textContent || ''));
+                  if (m) return Number(m[1]) * 60 + Number(m[2]);
+                } catch (_) {}
+                n = n.parentElement;
+              }
+              return 0;
+            };
+            const seenSrc = new Set();
+            const thumbs = [];
+            document.querySelectorAll('img').forEach((img) => {
+              if (isHatchAvatarMedia(img)) return;
+              const src = img.currentSrc || img.src || '';
+              if (!src || seenSrc.has(src)) return;
+              const r = img.getBoundingClientRect();
+              if (r.width < 100 || r.height < 100) return;
+              if (img.closest && img.closest('header, nav, aside, [role="banner"]')) return;
+              const dur = badgeOf(img);
+              let marker = false;
+              let n = img;
+              for (let i = 0; n && i < 5 && !marker; i++) {
+                const t = String(n.getAttribute && (n.getAttribute('aria-label') || ''))
+                  + ' ' + String(n.className && n.className.baseVal !== undefined
+                    ? n.className.baseVal : n.className || '');
+                if (/\b(video|play|putar)\b/i.test(t)) marker = true;
+                n = n.parentElement;
+              }
+              if (!dur && !marker && img !== candidateThumbEl) return;
+              seenSrc.add(src);
+              thumbs.push({ img, src, dur,
+                ratio: r.height > 0 ? r.width / r.height : 0 });
+            });
+            const idx = thumbs.findIndex((t) => t.img === candidateThumbEl
+              || t.src === (candidateThumbEl.currentSrc || candidateThumbEl.src || ''));
+            const tr = candidateThumbEl.getBoundingClientRect();
+            candidateThumbInfo = {
+              index: idx, count: thumbs.length,
+              durationSec: badgeOf(candidateThumbEl),
+              ratio: tr.height > 0 ? tr.width / tr.height : 0,
+              naturalRatio: candidateThumbEl.naturalHeight > 0
+                ? candidateThumbEl.naturalWidth / candidateThumbEl.naturalHeight : 0
+            };
+            slog('thumbnail kandidat urutan=' + (idx >= 0 ? (idx + 1) : '?')
+              + '/' + thumbs.length
+              + ' durasiLencana=' + (candidateThumbInfo.durationSec || '?')
+              + ' rasio=' + candidateThumbInfo.ratio.toFixed(3)
+              + ' rasioAlami=' + (candidateThumbInfo.naturalRatio
+                ? candidateThumbInfo.naturalRatio.toFixed(3) : '?'));
+          }
+        } catch (_) {}
         if (confident) {
           candidateMediaUrl = top.src;
           candidateMediaKind = top.kind;
@@ -908,6 +980,12 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const len = Number(resp.headers.get('content-length') || 0);
           if (/^video\/|application\/octet-stream/.test(ct)) {
             const blob = await resp.clone().blob();
+            registerSiteVideoBlob(blob, '', {
+              label: method + ' ' + schemeHost(url),
+              name: fileBaseFromUrl(url)
+                || sanitizeFileBase(fileNameFrom(url,
+                  resp.headers.get('content-disposition') || '', ''))
+            });
             if (isSaveResponse) slog('respons Save ' + method + ' ' + schemeHost(url)
               + ' blob tipe=' + (blob.type || ct) + ' ukuran=' + blob.size);
             if (isSaveResponse && blob.size > 20000
@@ -1010,6 +1088,168 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         }
         if (urls.length > 1) return { ambiguous: urls.length };
         return {};
+      };
+      // Registrasi blob video situs dengan metadata pengikat:
+      // urutan buat, ukuran, tipe, waktu relatif sejak shim
+      // dipasang, asal fetch/respons (metode + skema/host + nama
+      // berkas path/disposition), nama File bila ada. Blob yang
+      // sama (identitas objek) tidak didaftarkan dua kali; URL
+      // createObjectURL dan asal fetch digabungkan ke entri sama.
+      // Log aman: tanpa URL bertoken/kredensial/isi berkas.
+      const registerSiteVideoBlob = (blob, url, origin) => {
+        try {
+          if (!blob || !(blob.size > 20000)) return null;
+          const bt = String(blob.type || '');
+          if (bt && !/^video\//i.test(bt) && !/octet-stream/i.test(bt)) return null;
+          let entry = siteVideoBlobs.find((b) => b.blob === blob);
+          if (!entry) {
+            entry = { seq: ++siteVideoBlobSeq, blob, url: url || '',
+              at: Date.now(), type: bt, size: blob.size,
+              name: sanitizeFileBase(blob.name || ''),
+              originLabel: '', originName: '',
+              meta: null, metaPromise: null };
+            siteVideoBlobs.push(entry);
+            if (siteVideoBlobs.length > 30) siteVideoBlobs.shift();
+          }
+          if (url && !entry.url) entry.url = url;
+          if (origin) {
+            if (origin.label && !entry.originLabel) entry.originLabel = origin.label;
+            if (origin.name && !entry.originName) {
+              entry.originName = sanitizeFileBase(origin.name);
+            }
+          }
+          if (!entry.logged) {
+            entry.logged = true;
+            slog('blob video tertangkap #' + entry.seq
+              + ' ukuran=' + entry.size + ' tipe=' + (entry.type || '?')
+              + ' t+' + Math.round((entry.at - shimStartedAt) / 1000) + 's'
+              + ' asal=' + (entry.originLabel || 'createObjectURL')
+              + ' nama=' + (entry.name || entry.originName || 'tidak-ada'));
+          }
+          return entry;
+        } catch (_) { return null; }
+      };
+      // Probe metadata blob lewat elemen video tersembunyi
+      // (loadedmetadata): durasi + dimensi asli untuk dicocokkan
+      // lencana durasi dan rasio thumbnail pesan.
+      const probeBlobMeta = (entry) => {
+        if (entry.meta) return Promise.resolve(entry.meta);
+        if (entry.metaPromise) return entry.metaPromise;
+        entry.metaPromise = new Promise((resolve) => {
+          let done = false;
+          const finish = (meta) => {
+            if (done) return; done = true;
+            entry.meta = meta;
+            slog('blob video #' + entry.seq + ' metadata durasi='
+              + (meta.duration ? meta.duration.toFixed(1) : '?')
+              + ' dimensi=' + (meta.w || '?') + 'x' + (meta.h || '?'));
+            resolve(meta);
+          };
+          try {
+            const v = document.createElement('video');
+            v.muted = true; v.preload = 'metadata';
+            const u = entry.url || URL.createObjectURL(entry.blob);
+            const timer = setTimeout(() => finish({ duration: 0, w: 0, h: 0 }), 4000);
+            v.addEventListener('loadedmetadata', () => {
+              clearTimeout(timer);
+              finish({ duration: isFinite(v.duration) ? v.duration : 0,
+                w: v.videoWidth || 0, h: v.videoHeight || 0 });
+              try { v.removeAttribute('src'); v.load(); } catch (_) {}
+            });
+            v.addEventListener('error', () => {
+              clearTimeout(timer); finish({ duration: 0, w: 0, h: 0 });
+            });
+            v.src = u;
+          } catch (_) { finish({ duration: 0, w: 0, h: 0 }); }
+        });
+        return entry.metaPromise;
+      };
+      // Ikat blob tertangkap ke pesan yang di-Save. Yakin hanya
+      // bila: nama berkas persis cocok tunggal, ATAU satu-satunya
+      // blob yang durasi+rasionya cocok lencana/thumbnail, ATAU
+      // urutan thumbnail = urutan blob (jumlah sama) dan
+      // durasi+rasio pasangan itu cocok. Duplikat isi sama
+      // (ukuran+durasi+dimensi sama) dihitung satu kelompok.
+      // Selain itu ambigu: berhenti, sebut bukti yang kurang.
+      const bindSiteVideoBlob = async () => {
+        const avatarSrcs = hatchAvatarSrcs();
+        let entries = siteVideoBlobs.filter((b) =>
+          !(b.url && avatarSrcs.has(b.url)) && b.blob.size > 20000);
+        if (!entries.length) return {};
+        await Promise.all(entries.map((e) => probeBlobMeta(e)));
+        const groups = [];
+        entries.forEach((e) => {
+          const key = e.size + '|' + e.type + '|'
+            + Math.round((e.meta && e.meta.duration || 0) * 10) + '|'
+            + (e.meta && e.meta.w || 0) + 'x' + (e.meta && e.meta.h || 0);
+          const g = groups.find((x) => x.key === key);
+          if (g) g.entries.push(e); else groups.push({ key, entries: [e] });
+        });
+        const info = candidateThumbInfo || {};
+        const wantName = normalizeFileBase(candidateFileBase);
+        slog('ikat blob video: blob=' + entries.length
+          + ' kelompok=' + groups.length
+          + ' namaKandidat=' + (candidateFileBase || 'tidak-ada')
+          + ' thumbnail=' + (info.index >= 0 ? (info.index + 1) : '?')
+          + '/' + (info.count || '?')
+          + ' durasiLencana=' + (info.durationSec || '?') + ' ['
+          + groups.map((g) => {
+            const e = g.entries[0];
+            return '#' + e.seq + ' ' + e.size + 'B'
+              + ' dur=' + (e.meta && e.meta.duration
+                ? e.meta.duration.toFixed(1) : '?')
+              + ' ' + (e.meta && e.meta.w || '?') + 'x'
+              + (e.meta && e.meta.h || '?')
+              + ' nama=' + (e.name || e.originName || '?')
+              + (g.entries.length > 1 ? ' x' + g.entries.length : '');
+          }).join(' | ') + ']');
+        const pick = (g, reason) => ({ entry: g.entries[0], reason });
+        if (wantName) {
+          const hits = groups.filter((g) => g.entries.some((e) =>
+            normalizeFileBase(e.name || e.originName) === wantName));
+          if (hits.length === 1) return pick(hits[0], 'nama persis');
+          if (hits.length > 1) return { ambiguous: hits.length,
+            missing: 'nama sama pada ' + hits.length + ' kelompok blob berbeda' };
+        }
+        const ratioOf = (e) => (e.meta && e.meta.h > 0)
+          ? e.meta.w / e.meta.h : 0;
+        const durOk = (e) => Boolean(info.durationSec && e.meta
+          && e.meta.duration
+          && Math.abs(e.meta.duration - info.durationSec) <= 1.5);
+        const ratioOk = (e) => {
+          const want = info.naturalRatio || info.ratio || 0;
+          const got = ratioOf(e);
+          return Boolean(want && got && Math.abs(got - want) / want <= 0.15);
+        };
+        if (info.durationSec) {
+          const hits = groups.filter((g) => durOk(g.entries[0])
+            && ratioOk(g.entries[0]));
+          if (hits.length === 1) return pick(hits[0], 'durasi+rasio tunggal');
+          if (hits.length > 1 && info.index >= 0
+            && groups.length === info.count) {
+            const g = groups[info.index];
+            if (g && hits.includes(g)) return pick(g, 'urutan+durasi+rasio');
+          }
+        }
+        if (info.index >= 0 && groups.length === info.count
+          && groups.length > 0) {
+          const g = groups[info.index];
+          const e = g && g.entries[0];
+          if (e && ratioOk(e) && (!info.durationSec || durOk(e))) {
+            return pick(g, 'urutan thumbnail=blob + rasio'
+              + (info.durationSec ? '+durasi' : ''));
+          }
+        }
+        if (groups.length === 1) return pick(groups[0], 'satu kelompok blob');
+        const missing = [];
+        if (!wantName) missing.push('nama berkas kandidat tidak ada');
+        if (!info.durationSec) missing.push('lencana durasi thumbnail tidak terbaca');
+        if (info.count && groups.length !== info.count) {
+          missing.push('jumlah thumbnail video ' + info.count
+            + ' != kelompok blob ' + groups.length);
+        }
+        if (!missing.length) missing.push('durasi/rasio tidak cocok tunggal');
+        return { ambiguous: groups.length, missing: missing.join('; ') };
       };
       // Unduh satu URL media di webview akun ini: fetch keluar lewat
       // proxy/jembatan akun yang sama, gagal berhenti dengan error
@@ -1433,24 +1673,27 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                           hit.fileBase || candidateFileBase);
                         return;
                       }
-                      // Blob video yang dibuat situs untuk media
-                      // (bukan avatar): hanya bila tepat satu.
-                      const avatarSrcs2 = hatchAvatarSrcs();
-                      const blobs = siteVideoBlobs.filter((b) =>
-                        !avatarSrcs2.has(b.url) && b.blob.size > 20000);
-                      if (blobs.length === 1) {
-                        slog('watchdog memakai blob video situs ukuran='
-                          + blobs[0].blob.size);
-                        saveBlob(blobs[0].blob, nameForType(
-                          candidateFileBase || 'muse-video',
-                          blobs[0].blob.type, 'muse-video.mp4'));
+                      // Blob video tertangkap diikat ke pesan ini
+                      // lewat nama persis / durasi+rasio tunggal /
+                      // urutan thumbnail=blob. Ambigu = berhenti
+                      // menyebut bukti yang kurang, tidak menebak.
+                      const bound = await bindSiteVideoBlob();
+                      if (bound.entry) {
+                        slog('watchdog memakai blob video #' + bound.entry.seq
+                          + ' ikatan=' + bound.reason
+                          + ' ukuran=' + bound.entry.size);
+                        saveBlob(bound.entry.blob, nameForType(
+                          bound.entry.name || bound.entry.originName
+                            || candidateFileBase || 'muse-video',
+                          bound.entry.blob.type, 'muse-video.mp4'));
                         return;
                       }
-                      if (blobs.length > 1) {
-                        throw new Error('ada ' + blobs.length
-                          + ' blob video tertangkap dan tidak bisa '
-                          + 'dipastikan mana milik pesan ini; unduhan '
-                          + 'dibatalkan agar tidak tertukar');
+                      if (bound.ambiguous) {
+                        throw new Error('ada ' + bound.ambiguous
+                          + ' kelompok blob video tertangkap dan tidak '
+                          + 'bisa dipastikan mana milik pesan ini ('
+                          + (bound.missing || 'bukti ikatan kurang')
+                          + '); unduhan dibatalkan agar tidak tertukar');
                       }
                     }
                     if (respErr && !candidateMediaUrl) throw respErr;
@@ -1621,13 +1864,20 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                     collectSaveResponseUrls(JSON.stringify(this.response),
                       'XHR ' + this.__museSaveMethod + ' '
                       + schemeHost(this.__museSaveUrl), watchXhr);
-                  } else if (watchXhr && rt === 'blob' && this.response
+                  } else if (rt === 'blob' && this.response
                     && this.response.size > 20000
-                    && (!candidateExpectVideo
+                    && /^video\/|octet-stream/i.test(this.response.type || '')) {
+                    registerSiteVideoBlob(this.response, '', {
+                      label: 'XHR ' + this.__museSaveMethod + ' '
+                        + schemeHost(this.__museSaveUrl),
+                      name: fileBaseFromUrl(this.__museSaveUrl)
+                    });
+                    if (watchXhr && (!candidateExpectVideo
                       || /^video\/|octet-stream/i.test(this.response.type || ''))) {
-                    candidateBlob = this.response; candidateBlobAt = Date.now();
-                    slog('XHR blob sesudah Save tipe=' + (this.response.type || '')
-                      + ' ukuran=' + this.response.size);
+                      candidateBlob = this.response; candidateBlobAt = Date.now();
+                      slog('XHR blob sesudah Save tipe=' + (this.response.type || '')
+                        + ' ukuran=' + this.response.size);
+                    }
                   }
                 }
               } catch (_) {}
@@ -1643,10 +1893,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           try {
             if (obj && typeof obj === 'object' && 'size' in obj
               && obj.size > 20000 && /^video\//i.test(String(obj.type || ''))) {
-              if (!siteVideoBlobs.some((b) => b.url === url)) {
-                siteVideoBlobs.push({ blob: obj, url, at: Date.now() });
-                if (siteVideoBlobs.length > 20) siteVideoBlobs.shift();
-              }
+              registerSiteVideoBlob(obj, url, null);
             }
             if (inSaveWindow() && obj && typeof obj === 'object' && 'size' in obj) {
               slog('createObjectURL sesudah Save tipe=' + (obj.type || '') + ' ukuran=' + obj.size);
