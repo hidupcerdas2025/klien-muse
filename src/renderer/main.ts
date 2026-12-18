@@ -67,6 +67,47 @@ let splitRatio = 0.5;
 let preSplitSidebarCollapsed: boolean | null = null;
 let splitDualSend = false;
 
+// Drive bersama: link + instruksi hasil video (Pengaturan > Umum & Memori).
+// Draf lokal supaya ketikan user tidak hilang saat snapshot me-render ulang;
+// tersimpan persisten lewat updateSettings saat tombol Simpan ditekan.
+const DEFAULT_DRIVE_SHARED_LINK =
+  "https://drive.google.com/drive/folders/1-q9vJZKroDp8jXEh7N3wqasoKzLDMlGh";
+const DEFAULT_DRIVE_INSTRUCTION = `Hasil video jangan diandalkan dari tombol Save/unduhan chat. Sesudah video selesai dibuat:
+
+1. Upload berkas video final ke folder Drive bersama {folder}, subfolder 04-hasil.
+2. Nama berkas harus sama dengan nama item/storyboard-nya, supaya tidak tertukar. Bila nama sama sudah ada, jangan menimpa diam-diam; laporkan sebagai perlu cek.
+3. Atur tautan berkas menjadi siapa saja yang memiliki link dapat melihat. Link publik diperbolehkan untuk hasil ini.
+4. Verifikasi berkasnya benar-benar ada di 04-hasil sebelum melapor selesai.
+5. Pindahkan bahan/item yang sudah selesai ke 05-selesai dan perbarui file STATUS bersama.
+6. Laporkan ke chat ini persis dengan format ini, baris pertama wajib PROGRES:
+
+PROGRES: selesai <nama item>; hasil sudah di 04-hasil
+ITEM: <nama item persis seperti nama berkas/storyboard>
+STATUS: selesai
+LINK: <link publik berkas video di Drive>
+BERIKUTNYA: <item berikutnya atau antrean kosong>
+
+Bila upload gagal, link tidak bisa dibuat, atau berkas tidak terverifikasi di Drive, jangan menulis STATUS selesai. Tulis:
+
+PROGRES: <nama item> belum selesai; <sebab singkatnya>
+ITEM: <nama item>
+STATUS: perlu cek
+LINK: -
+BERIKUTNYA: tunggu pengecekan
+
+Jangan mengulang membuat video yang berkasnya sudah ada di 04-hasil. Cek STATUS dan isi folder dulu sebelum mulai, supaya tidak dobel.`;
+let driveLinkDraft: string | null = null;
+let driveInstructionDraft: string | null = null;
+function driveLinkValue(): string {
+  return driveLinkDraft ?? snapshot?.settings.driveSharedLink ?? DEFAULT_DRIVE_SHARED_LINK;
+}
+function driveInstructionValue(): string {
+  return driveInstructionDraft ?? snapshot?.settings.driveInstruction ?? DEFAULT_DRIVE_INSTRUCTION;
+}
+function driveInstructionFilled(): string {
+  return driveInstructionValue().replaceAll("{folder}", driveLinkValue().trim());
+}
+
 function isSplitViewActive(): boolean {
   if (miniMode || !snapshot || !splitSecondaryAccountId) return false;
   if (splitSecondaryAccountId === snapshot.activeAccountId) return false;
@@ -2272,6 +2313,27 @@ function renderSettingsStage(): string {
               <div class="field-row" style="gap:6px">
                 <button class="btn sm" id="btn-pick-download-dir">${tri("选择文件夹", "Choose Folder", "Pilih Folder")}</button>
                 ${st.downloadDir ? `<button class="btn sm" id="btn-reset-download-dir">${tri("恢复默认", "Reset to Default", "Kembalikan Bawaan")}</button>` : ""}
+              </div>
+            </div>
+            <div class="toggle-row" style="align-items:flex-start">
+              <div style="flex:1">
+                <strong>${tri("共享 Drive 文件夹", "Shared Drive Folder", "Drive Bersama")}</strong>
+                <small>${tri("视频成品上传到共享 Drive 文件夹并在聊天中报告链接；链接与说明都可编辑，{folder} 会替换为当前链接。链接留空则自动生产提示不附加此说明。", "Finished videos are uploaded to the shared Drive folder and reported with a link in chat; both link and instruction are editable, {folder} is replaced with the current link. An empty link disables the automatic production prompt addition.", "Hasil video diupload ke folder Drive bersama dan dilaporkan dengan link di chat; link dan instruksinya bisa diedit, {folder} diganti link yang sedang aktif. Link dikosongkan = instruksi tidak ditambahkan ke prompt produksi otomatis.")}</small>
+                <div class="field" style="margin-top:8px">
+                  <label>${tri("共享 Drive 文件夹链接", "Shared Drive folder link", "Link folder Drive bersama")}</label>
+                  <input id="set-drive-link" class="input" value="${esc(driveLinkValue())}" placeholder="https://drive.google.com/drive/folders/..." />
+                </div>
+                <div class="field" style="margin-top:8px">
+                  <label>${tri("视频成品上传 Drive 说明", "Instruction: send finished video to Drive", "Instruksi hasil video ke Drive")}</label>
+                  <textarea id="set-drive-instruction" class="textarea" rows="12">${esc(driveInstructionValue())}</textarea>
+                </div>
+                <div class="field-row" style="gap:6px;margin-top:8px;flex-wrap:wrap">
+                  <button class="btn sm primary" id="btn-save-drive">${tri("保存", "Save", "Simpan")}</button>
+                  <button class="btn sm" id="btn-copy-drive">${tri("复制说明", "Copy instruction", "Salin instruksi")}</button>
+                  <button class="btn sm" id="btn-send-drive-active">${tri("填入当前账号", "Insert into active account", "Kirim instruksi ke akun aktif")}</button>
+                  <button class="btn sm" id="btn-reset-drive-instruction">${tri("恢复默认", "Reset to Default", "Kembalikan Bawaan")}</button>
+                </div>
+                <small>${tri("“填入当前账号”只填入输入框，不会自动发送。", "“Insert into active account” only fills the composer; it does not send automatically.", "“Kirim instruksi ke akun aktif” hanya mengisi kolom chat akun aktif, tidak menekan kirim otomatis.")}</small>
               </div>
             </div>
             <div class="toggle-row">
@@ -4715,6 +4777,55 @@ function bindEvents(): void {
   });
   document.getElementById("btn-reset-download-dir")?.addEventListener("click", () => {
     void runAction(() => api.resetDownloadDir());
+  });
+  document.getElementById("set-drive-link")?.addEventListener("input", (e) => {
+    driveLinkDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("set-drive-instruction")?.addEventListener("input", (e) => {
+    driveInstructionDraft = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("btn-save-drive")?.addEventListener("click", () => {
+    void runAction(
+      () =>
+        api.updateSettings({
+          driveSharedLink: driveLinkValue().trim(),
+          driveInstruction: driveInstructionValue(),
+        }),
+      tri("共享 Drive 已保存", "Shared Drive saved", "Drive bersama tersimpan")
+    );
+  });
+  document.getElementById("btn-copy-drive")?.addEventListener("click", () => {
+    const text = driveInstructionFilled();
+    void (async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      showToast(tri("说明已复制", "Instruction copied", "Instruksi tersalin"));
+    })();
+  });
+  document.getElementById("btn-send-drive-active")?.addEventListener("click", () => {
+    void runAction(async () => {
+      const res = await api.injectTextToActiveMuse(driveInstructionFilled(), false);
+      if (!res.ok) throw new Error(res.error || "注入失败");
+    }, tri("说明已填入当前账号输入框", "Instruction inserted into the active account composer", "Instruksi terisi di kolom chat akun aktif"));
+  });
+  document.getElementById("btn-reset-drive-instruction")?.addEventListener("click", () => {
+    driveInstructionDraft = DEFAULT_DRIVE_INSTRUCTION;
+    void runAction(
+      () =>
+        api.updateSettings({
+          driveSharedLink: driveLinkValue().trim(),
+          driveInstruction: DEFAULT_DRIVE_INSTRUCTION,
+        }),
+      tri("说明已恢复默认", "Instruction reset to default", "Instruksi dikembalikan ke bawaan")
+    );
   });
   document.getElementById("set-tray")?.addEventListener("change", (e) => {
     void runAction(() => api.updateSettings({ minimizeToTray: (e.target as HTMLInputElement).checked }));

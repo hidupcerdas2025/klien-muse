@@ -3992,6 +3992,12 @@ impl AppManager {
           if let Some(dd) = arg0.get("downloadDir").and_then(|v| v.as_str()) {
             st.store.settings.download_dir = dd.trim().to_string();
           }
+          if let Some(link) = arg0.get("driveSharedLink").and_then(|v| v.as_str()) {
+            st.store.settings.drive_shared_link = link.trim().to_string();
+          }
+          if let Some(instr) = arg0.get("driveInstruction").and_then(|v| v.as_str()) {
+            st.store.settings.drive_instruction = instr.to_string();
+          }
         }
         {
           let dd = {
@@ -5061,8 +5067,19 @@ impl AppManager {
     }
     let target = cfg.daily_target.clamp(1, 100);
     let timeout_secs = (cfg.turn_timeout_mins.clamp(1, 240) as u64) * 60;
+    let (drive_link, drive_instruction) = {
+      let st = self.inner.lock().await;
+      (
+        st.store.settings.drive_shared_link.trim().to_string(),
+        st.store.settings.drive_instruction.clone(),
+      )
+    };
     let folder = if cfg.drive_folder.trim().is_empty() {
-      "folder Drive bersama produksi".to_string()
+      if drive_link.is_empty() {
+        "folder Drive bersama produksi".to_string()
+      } else {
+        drive_link.clone()
+      }
     } else {
       cfg.drive_folder.trim().to_string()
     };
@@ -5354,8 +5371,27 @@ impl AppManager {
       };
       let last_progress = group.production_state.last_progress.clone();
       let task = fill_production_template(&template, &item.label, nomor, target, &folder, &last_progress);
+      // Instruksi Drive bersama (Pengaturan > Umum & Memori) ditambahkan
+      // otomatis selama link folder tidak kosong, kecuali template tugas
+      // user sudah memuatnya (penanda frasa khas instruksi bawaan, atau
+      // gabungan link publik + 04-hasil).
+      let drive_block = if drive_link.is_empty() || drive_instruction.trim().is_empty() {
+        String::new()
+      } else {
+        let task_lower = task.to_lowercase();
+        let already = task_lower.contains("jangan diandalkan dari tombol save")
+          || (task_lower.contains("link publik") && task_lower.contains("04-hasil"));
+        if already {
+          String::new()
+        } else {
+          format!(
+            "\n\n{}",
+            drive_instruction.replace("{folder}", &drive_link)
+          )
+        }
+      };
       let prompt = format!(
-        "{task}\n\nPENTING anti-dobel: sebelum mengerjakan, cek STATUS bersama dan isi folder {folder}. Bila item ini sudah dikerjakan akun lain (ada di 03-sedang-dikerjakan) atau hasilnya sudah ada di 04-hasil/05-selesai, JANGAN buat ulang — laporkan STATUS: selesai dengan LINK hasil yang sudah ada, atau STATUS: perlu cek bila tidak jelas.\nProgres terakhir: {last_progress}\n\nLaporkan hasilmu di grup ini dengan format baku persis seperti ini:\nPROGRES: <ringkasan singkat>\nSTATUS: selesai\nLINK: <link Google Drive hasil video>\nBERIKUTNYA: <item berikutnya>\nBila belum selesai tulis STATUS: lanjut, bila gagal STATUS: gagal, bila tidak jelas STATUS: perlu cek."
+        "{task}{drive_block}\n\nPENTING anti-dobel: sebelum mengerjakan, cek STATUS bersama dan isi folder {folder}. Bila item ini sudah dikerjakan akun lain (ada di 03-sedang-dikerjakan) atau hasilnya sudah ada di 04-hasil/05-selesai, JANGAN buat ulang — laporkan STATUS: selesai dengan LINK hasil yang sudah ada, atau STATUS: perlu cek bila tidak jelas.\nProgres terakhir: {last_progress}\n\nLaporkan hasilmu di grup ini dengan format baku persis seperti ini:\nPROGRES: <ringkasan singkat>\nSTATUS: selesai\nLINK: <link Google Drive hasil video>\nBERIKUTNYA: <item berikutnya>\nBila belum selesai tulis STATUS: lanjut, bila gagal STATUS: gagal, bila tidak jelas STATUS: perlu cek."
       );
 
       let item_id = item.id.clone();
