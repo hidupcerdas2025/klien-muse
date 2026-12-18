@@ -351,6 +351,13 @@ fn valid_hhmm(raw: &str) -> bool {
 const ACCOUNT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
   AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
+/// UA mobile diagnostik (sakelar per akun, default mati): menguji
+/// apakah situs hanya memberi pemutar/Save video ke mobile, karena
+/// di browser HP bisa sedangkan webview desktop tidak, walau tanpa
+/// proxy. Risiko tata letak chat jadi mobile.
+const ACCOUNT_USER_AGENT_MOBILE: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) \
+  AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+
 fn account_browser_args(proxy_url: Option<&Url>) -> String {
   let mut args = String::from(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -505,6 +512,7 @@ fn open_account_popup(
   proxy_url: Option<Url>,
   bridge_auth: Option<BridgeAuth>,
   timezone: Option<String>,
+  mobile_identity: bool,
 ) -> tauri::webview::NewWindowResponse<tauri::Wry> {
   if !popup_url_allowed(&url) {
     download_log(&format!(
@@ -557,8 +565,12 @@ fn open_account_popup(
   // Identitas browser desktop biasa, sama dengan webview akun:
   // UA tanpa Edg/WebView2 + brands JS selaras, dipasang paling awal
   // sebelum skrip situs membaca navigator.
-  .user_agent(ACCOUNT_USER_AGENT)
-  .initialization_script_for_all_frames(muse_scripts::IDENTITY_INIT_JS);
+  .user_agent(if mobile_identity { ACCOUNT_USER_AGENT_MOBILE } else { ACCOUNT_USER_AGENT })
+  .initialization_script_for_all_frames(if mobile_identity {
+    muse_scripts::MOBILE_IDENTITY_INIT_JS
+  } else {
+    muse_scripts::IDENTITY_INIT_JS
+  });
   // Timezone akun dipasang SEBELUM shim Save: log kemampuan di shim
   // membaca Intl saat shim jalan, jadi urutan lama (timezone sesudah
   // shim) membuat log selalu menunjukkan timezone sistem PC.
@@ -619,6 +631,7 @@ fn open_account_popup(
   let proxy_nested = proxy_url;
   let bridge_nested = bridge_auth.clone();
   let tz_nested = timezone;
+  let mobile_nested = mobile_identity;
   builder = builder.on_new_window(move |u, f| {
     open_account_popup(
       Arc::clone(&mgr_nested),
@@ -631,6 +644,7 @@ fn open_account_popup(
       proxy_nested.clone(),
       bridge_nested.clone(),
       tz_nested.clone(),
+      mobile_nested,
     )
   });
   match builder.build() {
@@ -1298,6 +1312,7 @@ impl AppManager {
 
     let popup_profile_dir = profile_dir.clone();
     let popup_timezone = acc.timezone.clone();
+    let popup_mobile_identity = acc.diagnostic_mobile_identity;
     // Proxy berusername/password (socks5/socks5h/http) tidak diteruskan
     // autentikasinya oleh WebView2, jadi akun diarahkan ke jembatan proxy
     // lokal 127.0.0.1 yang meneruskan dengan autentikasi yang benar.
@@ -1368,8 +1383,16 @@ impl AppManager {
     .focused(foreground)
     // Identitas browser desktop biasa: UA tanpa Edg/WebView2 dan
     // brands JS selaras, dipasang paling awal sebelum skrip situs.
-    .user_agent(ACCOUNT_USER_AGENT)
-    .initialization_script_for_all_frames(muse_scripts::IDENTITY_INIT_JS);
+    .user_agent(if acc.diagnostic_mobile_identity {
+      ACCOUNT_USER_AGENT_MOBILE
+    } else {
+      ACCOUNT_USER_AGENT
+    })
+    .initialization_script_for_all_frames(if acc.diagnostic_mobile_identity {
+      muse_scripts::MOBILE_IDENTITY_INIT_JS
+    } else {
+      muse_scripts::IDENTITY_INIT_JS
+    });
     // Timezone akun sebelum shim Save supaya log kemampuan dan situs
     // membaca timezone akun (mis. Asia/Tokyo), bukan sistem PC.
     // Wajib for_all_frames seperti identitas/shim: skrip main-frame-only
@@ -1383,12 +1406,28 @@ impl AppManager {
     } else {
       download_log(&format!("timezone akun input=kosong akun={}", acc.id));
     }
+    // Diagnostik Play/Save: mode polos mematikan injeksi
+    // non-esensial (RAF/suspend/NET_HOOK/RUNTIME termasuk hook
+    // Turbopack+fetch kuota) untuk akun ini saja, menyisakan
+    // identitas+timezone+shim Save. Bila video jalan di mode ini,
+    // injeksi kita tersangka; bila tetap gagal, tersangka sisa
+    // header jaringan/identitas desktop-vs-mobile. Kuota/identitas
+    // akun tidak terbarui selama mode polos menyala.
+    download_log(&format!(
+      "mode diagnostik akun={} polos={} mobile={}",
+      acc.id, acc.diagnostic_bare_webview, acc.diagnostic_mobile_identity
+    ));
+    if !acc.diagnostic_bare_webview {
+      builder = builder
+        .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
+        .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
+        .initialization_script(muse_scripts::NET_HOOK_INIT_JS);
+    }
     builder = builder
-    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
-    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
-    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
-    .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS)
-    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
+      .initialization_script_for_all_frames(muse_scripts::SAVE_SHIM_INIT_JS);
+    if !acc.diagnostic_bare_webview {
+      builder = builder.initialization_script(muse_scripts::RUNTIME_INIT_JS);
+    }
     if let Some(px) = &effective_proxy {
       builder = builder.proxy_url(px.clone());
     }
@@ -1436,6 +1475,7 @@ impl AppManager {
         effective_proxy.clone(),
         popup_bridge_auth.clone(),
         popup_timezone.clone(),
+        popup_mobile_identity,
       )
     });
 
@@ -2328,6 +2368,8 @@ impl AppManager {
           .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
           .unwrap_or_default();
         let pinned = arg0.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+        let diagnostic_bare_webview = arg0.get("diagnosticBareWebview").and_then(|v| v.as_bool()).unwrap_or(false);
+        let diagnostic_mobile_identity = arg0.get("diagnosticMobileIdentity").and_then(|v| v.as_bool()).unwrap_or(false);
         let ck_raw = arg0.get("cookieText").and_then(|v| v.as_str()).unwrap_or("").trim();
         let cookies = if ck_raw.is_empty() { vec![] } else { parse_cookie_input(ck_raw)? };
         let email_hint = if cookies.is_empty() { None } else { extract_email_hint_from_cookies(&cookies) };
@@ -2367,6 +2409,8 @@ impl AppManager {
             pinned,
             tags,
             email_locked: false,
+            diagnostic_bare_webview,
+            diagnostic_mobile_identity,
           });
           st.active_account_id = Some(id.clone());
           st.store.last_active_account_id = Some(id.clone());
@@ -2436,6 +2480,18 @@ impl AppManager {
           }
           if let Some(pin) = arg0.get("pinned").and_then(|v| v.as_bool()) {
             st.store.accounts[idx].pinned = pin;
+          }
+          if let Some(bare) = arg0.get("diagnosticBareWebview").and_then(|v| v.as_bool()) {
+            if st.store.accounts[idx].diagnostic_bare_webview != bare {
+              st.store.accounts[idx].diagnostic_bare_webview = bare;
+              needs_recreate = true;
+            }
+          }
+          if let Some(mobile) = arg0.get("diagnosticMobileIdentity").and_then(|v| v.as_bool()) {
+            if st.store.accounts[idx].diagnostic_mobile_identity != mobile {
+              st.store.accounts[idx].diagnostic_mobile_identity = mobile;
+              needs_recreate = true;
+            }
           }
           if arg0.get("proxyUrl").is_some() {
             let np = normalize_account_proxy(arg0.get("proxyUrl").and_then(|v| v.as_str()))?;
@@ -3888,6 +3944,8 @@ impl AppManager {
                 pinned: false,
                 tags: vec![],
                 email_locked: false,
+                diagnostic_bare_webview: false,
+                diagnostic_mobile_identity: false,
               });
             }
             if st.active_account_id.is_none() {
