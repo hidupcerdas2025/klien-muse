@@ -1454,6 +1454,16 @@ function renderAccountsStage(): string {
   `;
 }
 
+// Preset for users who make storyboards by hand: the storyboard stage only
+// inventories the shared Drive folder instead of creating anything. The
+// {folder} and {target} placeholders are substituted by the production
+// engine at run time, exactly like a hand-typed template.
+const MANUAL_STORYBOARD_TEMPLATE = `Storyboard sudah saya buat manual. JANGAN membuat, mengubah, menghapus, atau menimpa storyboard apa pun.
+
+Periksa Google Drive bersama {folder}, subfolder 02-siap-produksi, dan file STATUS bersama. Daftarkan tepat {target} item yang statusnya siap diproduksi dan belum selesai, urut sesuai STATUS/nama file.
+
+Nama ITEM harus persis sama dengan nama file/folder bahan di Drive. Bila jumlah item siap tidak sama dengan {target}, atau ada status yang tidak jelas, laporkan STATUS: perlu cek dan jelaskan pada PROGRES.`;
+
 function defaultProductionConfig(): GroupProductionConfig {
   return {
     enabled: false,
@@ -2683,6 +2693,10 @@ function renderModal(): string {
             <div class="field">
               <label>${tri("分镜任务模板", "Storyboard task template", "Template tugas storyboard")}</label>
               <textarea id="m-prod-sb-task" class="input" rows="3" placeholder="${esc(tri("留空用默认。占位符 {target} {folder}", "Empty = default. Placeholders {target} {folder}", "Kosong = bawaan. Placeholder {target} {folder}"))}">${esc(cfg.storyboardTask)}</textarea>
+              <div class="field-row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+                <button type="button" class="btn xs" id="btn-prod-sb-manual">${tri("手动分镜（仅检查文件夹）", "Manual storyboard (check folder only)", "Storyboard manual (cek folder saja)")}</button>
+                <button type="button" class="btn xs" id="btn-prod-sb-default">${tri("使用默认模板", "Use default template", "Pakai template bawaan")}</button>
+              </div>
             </div>
             <div class="field">
               <label>${tri("视频任务模板", "Video task template", "Template tugas video")}</label>
@@ -4008,6 +4022,34 @@ function bindEvents(): void {
       const action = el.dataset.prodAction as "start" | "pause" | "resume" | "stop";
       void runAction(() => api.productionControl(g.id, action));
     };
+  });
+
+  // Preset buttons only fill/clear the storyboard template field; nothing
+  // is saved or run until the user presses Save. Existing text is never
+  // overwritten silently.
+  const fillStoryboardTemplate = async (next: string) => {
+    const field = document.getElementById("m-prod-sb-task") as HTMLTextAreaElement | null;
+    if (!field || field.value === next) return;
+    if (field.value.trim()) {
+      const ok = await askConfirm({
+        message: tri(
+          "分镜任务模板已有内容，要替换吗？",
+          "The storyboard task template already has text. Replace it?",
+          "Template tugas storyboard sudah berisi teks. Ganti isinya?"
+        ),
+        confirmLabel: tri("替换", "Replace", "Ya, ganti"),
+        cancelLabel: tri("取消", "Cancel", "Batal"),
+      });
+      if (!ok) return;
+    }
+    field.value = next;
+    field.focus();
+  };
+  document.getElementById("btn-prod-sb-manual")?.addEventListener("click", () => {
+    void fillStoryboardTemplate(MANUAL_STORYBOARD_TEMPLATE);
+  });
+  document.getElementById("btn-prod-sb-default")?.addEventListener("click", () => {
+    void fillStoryboardTemplate("");
   });
 
   document.getElementById("btn-submit-production")?.addEventListener("click", () => {
