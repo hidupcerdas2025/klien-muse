@@ -1522,7 +1522,7 @@ impl AppManager {
           .unwrap_or_else(|| format!("muse-file-{}", now_ms()));
         download_log(&format!(
           "on_download diminta {} nama={suggested}",
-          url_scheme_host(url)
+          url_scheme_host(&url)
         ));
         let dl_dir = self.effective_download_dir();
         let dest = Self::reserve_downloads_dest(&dl_dir, &suggested);
@@ -1612,7 +1612,7 @@ impl AppManager {
       tauri::webview::DownloadEvent::Finished { url, path, success } => {
         download_log(&format!(
           "on_download selesai {} sukses={success} berkas={}",
-          url_scheme_host(url),
+          url_scheme_host(&url),
           path
             .as_ref()
             .and_then(|p| p.file_name())
