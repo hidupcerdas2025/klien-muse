@@ -122,7 +122,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
         window.__museQuota = null; window.__museQuotaDetail = null;
         try { localStorage.removeItem('__muse_cached_quota__'); localStorage.removeItem('__muse_cached_quota_detail_v2__'); } catch (_) {}
       };
-      const markAuthOk = () => { authCheck.status = 'ok'; authCheck.reason = ''; authCheck.checkedAt = Date.now(); };
+      const markAuthOk = () => { authCheck.status = 'ok'; authCheck.reason = ''; authCheck.checkedAt = Date.now(); authCheck.failStreak = 0; };
 
       const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
       const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
@@ -343,17 +343,17 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
       if (isMuseHost) {
         try {
           const tpArr = Array.isArray(globalThis.TURBOPACK) ? globalThis.TURBOPACK : [];
-          tpArr.forEach(scanTpChunk);
+          tpArr.forEach((chunk) => { try { scanTpChunk(chunk); } catch (_) {} });
           const origArrPush = Array.prototype.push;
           tpArr.push = function(...items) {
-            items.forEach(scanTpChunk);
+            try { items.forEach((item) => { try { scanTpChunk(item); } catch (_) {} }); } catch (_) {}
             return origArrPush.apply(this, items);
           };
           let tpRuntime = (!Array.isArray(globalThis.TURBOPACK) && globalThis.TURBOPACK) ? globalThis.TURBOPACK : null;
           if (tpRuntime && typeof tpRuntime.push === 'function') {
             const origObjPush = tpRuntime.push.bind(tpRuntime);
             tpRuntime.push = function(...items) {
-              items.forEach(scanTpChunk);
+              try { items.forEach((item) => { try { scanTpChunk(item); } catch (_) {} }); } catch (_) {}
               return origObjPush(...items);
             };
           } else {
@@ -365,7 +365,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
                 if (val && typeof val === 'object' && !Array.isArray(val) && typeof val.push === 'function') {
                   const origPush = val.push.bind(val);
                   val.push = function(...items) {
-                    items.forEach(scanTpChunk);
+                    try { items.forEach((item) => { try { scanTpChunk(item); } catch (_) {} }); } catch (_) {}
                     return origPush(...items);
                   };
                   tpRuntime = val;
@@ -383,30 +383,35 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
 
         window.__museVerifySession = async (force) => {
           if (authCheck.inflight) return;
-          const cooldown = authCheck.status === 'ok' ? 120000 : 15000;
+          const failStreak = authCheck.failStreak || 0;
+          const cooldown = authCheck.status === 'ok' ? 120000 : (failStreak > 0 ? Math.min(300000, 60000 * Math.pow(2, failStreak - 1)) : 15000);
           if (!force && authCheck.checkedAt && Date.now() - authCheck.checkedAt < cooldown) return;
           const fetchFn = typeof origFetch === 'function' ? origFetch : window.fetch;
           if (typeof fetchFn !== 'function') return;
           authCheck.inflight = true;
           try {
             const r1 = await fetchFn.call(window, '/api/client-version', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
-            if (r1 && r1.status === 401) { markAuthInvalid('client_version_401'); return; }
+            if (r1 && r1.status === 401) { authCheck.failStreak = (authCheck.failStreak || 0) + 1; markAuthInvalid('client_version_401'); return; }
             if (r1 && r1.ok) {
               try { r1.clone().text().then(inspectText).catch(() => {}); } catch (_) {}
               const r2 = await fetchFn.call(window, '/api/auth/check', { method: 'POST', credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' } });
-              if (r2 && (r2.status === 401 || r2.status === 403)) { markAuthInvalid('auth_check_' + r2.status); return; }
+              if (r2 && (r2.status === 401 || r2.status === 403)) { authCheck.failStreak = (authCheck.failStreak || 0) + 1; markAuthInvalid('auth_check_' + r2.status); return; }
               if (r2 && r2.ok) { try { r2.clone().text().then(inspectText).catch(() => {}); } catch (_) {} markAuthOk(); return; }
             }
+            authCheck.failStreak = (authCheck.failStreak || 0) + 1;
             authCheck.checkedAt = Date.now();
-          } catch (_) { authCheck.checkedAt = Date.now(); }
+          } catch (_) { authCheck.failStreak = (authCheck.failStreak || 0) + 1; authCheck.checkedAt = Date.now(); }
           finally { authCheck.inflight = false; }
         };
 
         window.__museRefreshBackendQuota = async (force) => {
           if (window.__museQuotaInflight) return;
+          if (window.__museQuotaLastFailed && window.__museQuotaAttemptAt && Date.now() - window.__museQuotaAttemptAt < 90000) return;
           if (!force && window.__museQuotaFetchedAt && Date.now() - window.__museQuotaFetchedAt < 90000) return;
           const tpGlobal = globalThis.TURBOPACK;
           if (!tpGlobal || Array.isArray(tpGlobal) || typeof tpGlobal.push !== 'function') return;
+          window.__museQuotaAttemptAt = Date.now();
+          window.__museQuotaLastFailed = true;
           window.__museQuotaInflight = true;
           try {
             if (!window.__museTp) {
@@ -439,7 +444,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
                 const res = await fn({ includeAgreement: true });
                 inspectNode(res, 0, true);
                 const mapped = mapMuseSub(res);
-                if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); return; }
+                if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); window.__museQuotaLastFailed = false; saveDetail(mapped); return; }
               }
             }
             let callServerFn = null;
@@ -451,7 +456,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
               const res = await callServerFn(aid, [{ includeAgreement: true }]);
               inspectNode(res, 0, true);
               const mapped = mapMuseSub(res);
-              if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); saveDetail(mapped); }
+              if (mapped) { markAuthOk(); window.__museQuotaFetchedAt = Date.now(); window.__museQuotaLastFailed = false; saveDetail(mapped); }
             }
           } catch (err) {
             const msg = String(err && (err.message || err));
@@ -541,7 +546,7 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
                 }
                 const isChatTraffic = !!(reqPath && (reqPath.startsWith('/api/chat') || reqPath.startsWith('/api/messages') || reqPath.startsWith('/api/conversations') || reqPath.startsWith('/api/threads') || reqPath.startsWith('/api/upload') || reqPath.startsWith('/api/files')));
                 const isAccountMetaPath = !!(reqPath && /auth|account|profile|user|viewer|me\b|settings|billing|subscription|quota|usage|credit|client-version/i.test(reqPath));
-                if (!isChatTraffic && res.status !== 204 && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('text/x-component') && (ct.includes('json') || ct.includes('text/plain')) && (isAccountMetaPath || !window.__museQuotaDetail)) {
+                if (!isChatTraffic && res.status !== 204 && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('text/x-component') && (ct.includes('json') || ct.includes('text/plain')) && isAccountMetaPath) {
                   res.clone().text().then(inspectText).catch(() => {});
                 }
                 if (reqUrl.includes('/api/chat') || reqUrl.includes('/api/messages')) {
@@ -721,7 +726,19 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
             if (desc && desc.set) desc.set.call(el, text); else el.value = text;
             el.dispatchEvent(new Event('input', { bubbles: true }));
           } else {
-            el.textContent = text; el.dispatchEvent(new Event('input', { bubbles: true }));
+            let inserted = false;
+            if (text) {
+              try {
+                el.focus();
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                inserted = !!(document.execCommand && document.execCommand('insertText', false, text));
+              } catch (_) { inserted = false; }
+            }
+            if (!inserted) { el.textContent = text; el.dispatchEvent(new Event('input', { bubbles: true })); }
           }
         };
         document.addEventListener('input', (ev) => {
@@ -1086,6 +1103,7 @@ pub fn timezone_override_js(tz: &str) -> String {
         const tz = __TZ__;
         if (!tz) return;
         const OrigDTF = Intl.DateTimeFormat;
+        try { new OrigDTF(undefined, { timeZone: tz }); } catch (_) { return; }
         const PatchedDTF = function(locales, options) {
           const nextOpts = Object.assign({}, options || {});
           if (!nextOpts.timeZone) nextOpts.timeZone = tz;
