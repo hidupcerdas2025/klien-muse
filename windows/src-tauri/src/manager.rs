@@ -90,6 +90,135 @@ struct InnerState {
 
 static POPUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Kredensial acak jembatan proxy satu akun (lihat proxy_bridge).
+/// Hanya hidup di memori selama webview akun itu ada; tidak pernah
+/// masuk log/notice/UI dan berganti tiap jembatan dimulai ulang.
+#[derive(Clone)]
+struct BridgeAuth {
+  port: u16,
+  username: String,
+  password: String,
+}
+
+/// Registry popup per akun: account_id -> label jendela popup yang
+/// sedang terbuka. Mutex sinkron terpisah dari InnerState karena
+/// callback new-window/destroyed berjalan sinkron di thread utama dan
+/// tidak boleh menunggu Mutex async. Semua jalur yang mengeluarkan
+/// akun dari warm pool (evict, hapus akun, bersihkan sesi, ganti
+/// konfigurasi proxy/timezone, impor backup) menutup popup akun itu
+/// lebih dulu lewat close_account_popups, supaya popup tidak tertinggal
+/// memakai profil/jembatan yang sudah dimatikan.
+type PopupRegistry = Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>;
+
+fn register_popup(popups: &PopupRegistry, account_id: &str, label: &str) {
+  if let Ok(mut reg) = popups.lock() {
+    reg
+      .entry(account_id.to_string())
+      .or_default()
+      .insert(label.to_string());
+  }
+}
+
+fn unregister_popup(popups: &PopupRegistry, account_id: &str, label: &str) {
+  if let Ok(mut reg) = popups.lock() {
+    if let Some(labels) = reg.get_mut(account_id) {
+      labels.remove(label);
+      if labels.is_empty() {
+        reg.remove(account_id);
+      }
+    }
+  }
+}
+
+/// Tutup semua popup akun ini dan kosongkan registry-nya. Label basi
+/// (jendela sudah ditutup user sebelum event Destroyed sempat
+/// terdaftar) dilewati diam-diam.
+fn close_account_popups(app: &AppHandle, popups: &PopupRegistry, account_id: &str) {
+  let labels: Vec<String> = popups
+    .lock()
+    .ok()
+    .and_then(|mut reg| reg.remove(account_id))
+    .map(|set| set.into_iter().collect())
+    .unwrap_or_default();
+  for label in labels {
+    if let Some(window) = app.get_webview_window(&label) {
+      let _ = window.close();
+    }
+  }
+}
+
+/// Pasang handler BasicAuthenticationRequested WebView2 yang menjawab
+/// tantangan 407 jembatan proxy lokal dengan token acak akun ini.
+///
+/// Kredensial tidak bisa ditaruh di --proxy-server/proxy_url (Chromium
+/// menolak proxy URL ber-username:password), jadi satu-satunya jalur
+/// adalah event ini. Handler hanya menjawab bila URI tantangan persis
+/// jembatan akun ini (http://127.0.0.1:<port>); tantangan autentikasi
+/// situs biasa dibiarkan ke dialog bawaan WebView2 supaya token
+/// jembatan tidak pernah terkirim ke situs. Mengembalikan false bila
+/// handler gagal dipasang — pemanggil wajib membatalkan webview akun
+/// berproxy daripada membiarkannya gagal/dialihkan diam-diam.
+fn install_bridge_auth_handler(
+  platform: tauri::webview::PlatformWebview,
+  auth: &BridgeAuth,
+) -> bool {
+  #[cfg(windows)]
+  {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_10;
+    use webview2_com::BasicAuthenticationRequestedEventHandler;
+    use windows_core::{Interface as _, PCWSTR, PWSTR};
+
+    let port = auth.port;
+    let username = auth.username.clone();
+    let password = auth.password.clone();
+    let handler = BasicAuthenticationRequestedEventHandler::create(Box::new(
+      move |_sender, args| {
+        let Some(args) = args else {
+          return Ok(());
+        };
+        let mut uri = PWSTR::null();
+        unsafe { args.Uri(&mut uri)? };
+        let uri_text = unsafe { uri.to_string() }.unwrap_or_default();
+        let is_bridge = Url::parse(&uri_text)
+          .map(|u| {
+            u.scheme() == "http"
+              && u.host_str() == Some("127.0.0.1")
+              && u.port() == Some(port)
+          })
+          .unwrap_or(false);
+        if !is_bridge {
+          return Ok(());
+        }
+        let response = unsafe { args.Response()? };
+        let user_w: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
+        let pass_w: Vec<u16> = password.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+          response.SetUserName(&PCWSTR::from_raw(user_w.as_ptr()))?;
+          response.SetPassword(&PCWSTR::from_raw(pass_w.as_ptr()))?;
+        }
+        Ok(())
+      },
+    ));
+    unsafe {
+      let Ok(core) = platform.controller().CoreWebView2() else {
+        return false;
+      };
+      let Ok(core10) = core.cast::<ICoreWebView2_10>() else {
+        return false;
+      };
+      let mut token = 0i64;
+      core10
+        .add_BasicAuthenticationRequested(&handler, &mut token)
+        .is_ok()
+    }
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = (platform, auth);
+    false
+  }
+}
+
 /// Hasil satu giliran anggota. Timeout sesudah prompt terkirim dibedakan
 /// dari kegagalan biasa: agen lama mungkin masih bekerja, jadi mode
 /// produksi tidak boleh mengestafetkan item yang sama secara otomatis
@@ -246,10 +375,13 @@ fn media_permission_response(
 fn open_account_popup(
   mgr: Arc<AppManager>,
   app: &AppHandle,
+  account_id: String,
+  popups: PopupRegistry,
   url: Url,
   features: tauri::webview::NewWindowFeatures,
   profile_dir: PathBuf,
   proxy_url: Option<Url>,
+  bridge_auth: Option<BridgeAuth>,
   timezone: Option<String>,
 ) -> tauri::webview::NewWindowResponse<tauri::Wry> {
   if !popup_url_allowed(&url) {
@@ -257,9 +389,12 @@ fn open_account_popup(
   }
   let n = POPUP_COUNTER.fetch_add(1, Ordering::SeqCst);
   let label = format!("acc-popup-{n}");
+  // Daftarkan sebelum build supaya evict/hapus akun yang terjadi
+  // bersamaan tetap menemukan dan menutup popup ini.
+  register_popup(&popups, &account_id, &label);
   let mut builder = tauri::WebviewWindowBuilder::new(
     app,
-    label,
+    label.clone(),
     tauri::WebviewUrl::External(url),
   )
   .title("Muse Switcher")
@@ -299,28 +434,60 @@ fn open_account_popup(
   });
   // Popup di dalam popup (mis. langkah OAuth berikutnya) diperlakukan sama.
   let app_nested = app.clone();
+  let account_nested = account_id.clone();
+  let popups_nested = Arc::clone(&popups);
   let profile_nested = profile_dir;
   let proxy_nested = proxy_url;
+  let bridge_nested = bridge_auth.clone();
   let tz_nested = timezone;
   builder = builder.on_new_window(move |u, f| {
     open_account_popup(
       Arc::clone(&mgr),
       &app_nested,
+      account_nested.clone(),
+      Arc::clone(&popups_nested),
       u,
       f,
       profile_nested.clone(),
       proxy_nested.clone(),
+      bridge_nested.clone(),
       tz_nested.clone(),
     )
   });
   match builder.build() {
-    Ok(window) => tauri::webview::NewWindowResponse::Create { window },
-    Err(_) => tauri::webview::NewWindowResponse::Deny,
+    Ok(window) => {
+      // Popup memakai token jembatan yang sama dengan webview akunnya.
+      // Handler dipasang segera sesudah build; kredensial proxy yang
+      // sudah dijawab webview akun biasanya tersimpan di profil yang
+      // sama, jadi popup tidak menantang ulang.
+      if let Some(auth) = bridge_auth {
+        let _ = window.with_webview(move |platform| {
+          let _ = install_bridge_auth_handler(platform, &auth);
+        });
+      }
+      // Popup yang ditutup user (atau window.close() dari halaman
+      // connect) dibersihkan dari registry.
+      let reg = Arc::clone(&popups);
+      let acc = account_id.clone();
+      let lbl = label.clone();
+      window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+          unregister_popup(&reg, &acc, &lbl);
+        }
+      });
+      tauri::webview::NewWindowResponse::Create { window }
+    }
+    Err(_) => {
+      unregister_popup(&popups, &account_id, &label);
+      tauri::webview::NewWindowResponse::Deny
+    }
   }
 }
 
 pub struct AppManager {
   inner: Mutex<InnerState>,
+  /// Popup terbuka per akun (lihat PopupRegistry).
+  popup_registry: PopupRegistry,
   /// Cache folder unduhan pilihan user (kosong = Downloads bawaan).
   /// Handler download berjalan sinkron, jadi tidak bisa menunggu Mutex
   /// async InnerState; cache ini diperbarui saat pengaturan diubah.
@@ -381,6 +548,7 @@ impl AppManager {
         relay_state: RelayState::idle(17420),
       }),
       download_dir_cache: std::sync::Mutex::new(initial_download_dir),
+      popup_registry: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
   }
 
@@ -747,6 +915,7 @@ impl AppManager {
 
   fn reclaim_idle_background_views_locked(
     app: &AppHandle,
+    popups: &PopupRegistry,
     st: &mut InnerState,
     force_all: bool,
   ) -> usize {
@@ -768,13 +937,14 @@ impl AppManager {
       .collect();
     let count = to_evict.len();
     for id in to_evict {
-      Self::close_account_view_locked(app, st, &id);
+      Self::close_account_view_locked(app, popups, st, &id);
     }
     count
   }
 
   fn release_same_proxy_peers_locked(
     app: &AppHandle,
+    popups: &PopupRegistry,
     st: &mut InnerState,
     target_id: &str,
     reserving: bool,
@@ -812,14 +982,22 @@ impl AppManager {
         .filter(|id| id != target_id && !Self::account_view_protected(st, id))
         .min_by_key(|id| st.warm_pool.get(id).map(|e| e.last_used_ms).unwrap_or(0));
       let Some(vid) = victim else { break };
-      Self::close_account_view_locked(app, st, &vid);
+      Self::close_account_view_locked(app, popups, st, &vid);
     }
   }
 
-  // Tutup webview akun (bila ada) dan matikan jembatan proxy-nya.
-  // Semua jalur yang mengeluarkan akun dari warm_pool wajib lewat sini
-  // supaya listener loopback tidak bocor.
-  fn close_account_view_locked(app: &AppHandle, st: &mut InnerState, account_id: &str) {
+  // Tutup popup akun lebih dulu, lalu webview akun (bila ada), lalu
+  // matikan jembatan proxy-nya. Semua jalur yang mengeluarkan akun
+  // dari warm_pool wajib lewat sini supaya popup tidak tertinggal
+  // memakai profil/jembatan yang sudah dimatikan dan listener
+  // loopback tidak bocor.
+  fn close_account_view_locked(
+    app: &AppHandle,
+    popups: &PopupRegistry,
+    st: &mut InnerState,
+    account_id: &str,
+  ) {
+    close_account_popups(app, popups, account_id);
     if let Some(rem) = st.warm_pool.remove(account_id) {
       if let Some(wv) = app.get_webview(&rem.webview_label) {
         let _ = wv.close();
@@ -827,6 +1005,34 @@ impl AppManager {
     }
     if let Some(bridge) = st.proxy_bridges.remove(account_id) {
       bridge.shutdown();
+    }
+  }
+
+  /// Hapus folder profil akun dengan percobaan ulang singkat:
+  /// webview/popup yang baru ditutup bisa masih mengunci berkas
+  /// WebView2 sesaat. Hasil akhir dikembalikan apa adanya supaya
+  /// pemanggil melaporkan kegagalan dengan jujur, bukan mengklaim
+  /// profil/sesi sudah bersih padahal foldernya masih ada.
+  async fn remove_profile_dir(prof_dir: &PathBuf) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+      if !prof_dir.exists() {
+        return Ok(());
+      }
+      match fs::remove_dir_all(prof_dir) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+          last_err = e.to_string();
+          if attempt < 9 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+          }
+        }
+      }
+    }
+    if prof_dir.exists() {
+      Err(last_err)
+    } else {
+      Ok(())
     }
   }
 
@@ -853,7 +1059,7 @@ impl AppManager {
         }
         return Ok(lbl);
       }
-      Self::release_same_proxy_peers_locked(app, &mut st, account_id, true);
+      Self::release_same_proxy_peers_locked(app, &self.popup_registry, &mut st, account_id, true);
       while st.warm_pool.len() >= MAX_WARM_VIEWS {
         let victim = st
           .warm_pool
@@ -864,7 +1070,7 @@ impl AppManager {
           .min_by_key(|(_, e)| e.last_used_ms)
           .map(|(k, _)| k.clone());
         let Some(vid) = victim else { break };
-        Self::close_account_view_locked(app, &mut st, &vid);
+        Self::close_account_view_locked(app, &self.popup_registry, &mut st, &vid);
       }
       let prof = st.user_data_dir.join("profiles").join(&acc.id);
       let _ = fs::create_dir_all(&prof);
@@ -879,34 +1085,30 @@ impl AppManager {
     let (left_w, top_inset, stage_w, stage_h) =
       Self::stage_bounds_for_window(app, sidebar_collapsed, mini_mode);
 
-    let url = Url::parse("https://muse.ai/").unwrap();
     let popup_profile_dir = profile_dir.clone();
     let popup_timezone = acc.timezone.clone();
-    let mut builder = tauri::webview::WebviewBuilder::new(
-      label.clone(),
-      tauri::WebviewUrl::External(url),
-    )
-    .data_directory(profile_dir)
-    .focused(foreground)
-    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
-    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
-    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
-    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
-
-    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
-    }
     // Proxy berusername/password (socks5/socks5h/http) tidak diteruskan
     // autentikasinya oleh WebView2, jadi akun diarahkan ke jembatan proxy
     // lokal 127.0.0.1 yang meneruskan dengan autentikasi yang benar.
-    // Bila jembatan gagal dimulai, pembuatan webview dibatalkan dengan
-    // notice yang jelas — akun berproxy tidak boleh jatuh ke IP rumah.
+    // Jembatan dimulai sebelum webview dibuat dan webview dibuka di
+    // about:blank dulu: handler token jembatan harus terpasang sebelum
+    // navigasi pertama menantang 407. Bila jembatan gagal dimulai,
+    // pembuatan webview dibatalkan dengan notice yang jelas — akun
+    // berproxy tidak boleh jatuh ke IP rumah.
     let mut bridge_handle: Option<BridgeHandle> = None;
+    let mut bridge_auth: Option<BridgeAuth> = None;
     let mut effective_proxy: Option<Url> = None;
     if let Some(px) = acc.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
       match Url::parse(px) {
         Ok(parsed_px) if needs_bridge(&parsed_px) => match start_bridge(&parsed_px).await {
           Ok(handle) => {
+            bridge_auth = Some(BridgeAuth {
+              port: handle.port,
+              username: handle.username.clone(),
+              password: handle.password.clone(),
+            });
+            effective_proxy =
+              Url::parse(&format!("http://127.0.0.1:{}", handle.port)).ok();
             bridge_handle = Some(handle);
           }
           Err(msg) => {
@@ -918,8 +1120,7 @@ impl AppManager {
           }
         },
         Ok(parsed_px) => {
-          effective_proxy = Some(parsed_px.clone());
-          builder = builder.proxy_url(parsed_px);
+          effective_proxy = Some(parsed_px);
         }
         Err(_) => {
           let msg = "代理地址格式无效，账号视图未打开以避免直连".to_string();
@@ -931,11 +1132,39 @@ impl AppManager {
         }
       }
     }
-    if let Some(handle) = &bridge_handle {
-      if let Ok(local_px) = Url::parse(&format!("http://127.0.0.1:{}", handle.port)) {
-        effective_proxy = Some(local_px.clone());
-        builder = builder.proxy_url(local_px);
+    if bridge_auth.is_some() && effective_proxy.is_none() {
+      if let Some(bridge) = bridge_handle.take() {
+        bridge.shutdown();
       }
+      let msg = "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连".to_string();
+      let mut st = self.inner.lock().await;
+      st.notice = Some(msg.clone());
+      drop(st);
+      self.emit_snapshot(app).await;
+      return Err(msg);
+    }
+
+    let initial_url = if bridge_auth.is_some() {
+      Url::parse("about:blank").unwrap()
+    } else {
+      Url::parse("https://muse.ai/").unwrap()
+    };
+    let mut builder = tauri::webview::WebviewBuilder::new(
+      label.clone(),
+      tauri::WebviewUrl::External(initial_url),
+    )
+    .data_directory(profile_dir)
+    .focused(foreground)
+    .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
+    .initialization_script(muse_scripts::BACKGROUND_SUSPEND_INIT_JS)
+    .initialization_script(muse_scripts::NET_HOOK_INIT_JS)
+    .initialization_script(muse_scripts::RUNTIME_INIT_JS);
+
+    if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
+      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+    }
+    if let Some(px) = &effective_proxy {
+      builder = builder.proxy_url(px.clone());
     }
 
     // Argumen browser: izinkan autoplay pratinjau video chat, dengan
@@ -954,14 +1183,20 @@ impl AppManager {
     // open_account_popup); tanpa ini permintaan new-window ditolak diam-diam.
     let app_popup = app.clone();
     let mgr_popup = Arc::clone(self);
+    let popup_account_id = acc.id.clone();
+    let popup_registry = Arc::clone(&self.popup_registry);
+    let popup_bridge_auth = bridge_auth.clone();
     builder = builder.on_new_window(move |u, f| {
       open_account_popup(
         Arc::clone(&mgr_popup),
         &app_popup,
+        popup_account_id.clone(),
+        Arc::clone(&popup_registry),
         u,
         f,
         popup_profile_dir.clone(),
         effective_proxy.clone(),
+        popup_bridge_auth.clone(),
         popup_timezone.clone(),
       )
     });
@@ -976,7 +1211,11 @@ impl AppManager {
     let app_load = app.clone();
     let acc_id_load = acc.id.clone();
     builder = builder.on_page_load(move |_wv, payload| {
-      if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+      // about:blank awal akun berproxy bukan tanda siap: hanya halaman
+      // https (muse.ai) yang menandai ready + probe + sinkron plugin.
+      if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+        && payload.url().scheme() == "https"
+      {
         let mgr_c = Arc::clone(&mgr_load);
         let app_c = app_load.clone();
         let aid = acc_id_load.clone();
@@ -1009,6 +1248,42 @@ impl AppManager {
 
     if !foreground {
       let _ = wv.hide();
+    }
+
+    // Akun berproxy: pasang handler token jembatan dan tunggu
+    // konfirmasinya sebelum navigasi ke muse.ai. Gagal pasang =
+    // webview ditutup dan jembatan dimatikan dengan notice jelas,
+    // bukan dibiarkan menantang 407 tanpa jawaban atau jalan direct.
+    if let Some(auth) = bridge_auth.clone() {
+      let (tx, rx) = std::sync::mpsc::channel::<bool>();
+      let queued = wv.with_webview(move |platform| {
+        let _ = tx.send(install_bridge_auth_handler(platform, &auth));
+      });
+      let installed = if queued.is_ok() {
+        tokio::task::spawn_blocking(move || {
+          rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+      } else {
+        false
+      };
+      let navigated = installed
+        && wv
+          .navigate(Url::parse("https://muse.ai/").unwrap())
+          .is_ok();
+      if !navigated {
+        let _ = wv.close();
+        if let Some(bridge) = bridge_handle.take() {
+          bridge.shutdown();
+        }
+        let msg = "本地代理桥启动失败：无法监听本地端口，账号视图未打开以避免直连".to_string();
+        let mut st = self.inner.lock().await;
+        st.notice = Some(msg.clone());
+        drop(st);
+        self.emit_snapshot(app).await;
+        return Err(msg);
+      }
     }
 
     {
@@ -1504,7 +1779,7 @@ impl AppManager {
         }
         let freed = {
           let mut st = mgr_probe.inner.lock().await;
-          Self::reclaim_idle_background_views_locked(&app_probe, &mut st, false)
+          Self::reclaim_idle_background_views_locked(&app_probe, &mgr_probe.popup_registry, &mut st, false)
         };
         if freed > 0 {
           let _ = mgr_probe.emit_snapshot(&app_probe).await;
@@ -1692,7 +1967,7 @@ impl AppManager {
       "freeBackgroundMemory" => {
         let (freed, warm_count) = {
           let mut st = self.inner.lock().await;
-          let f = Self::reclaim_idle_background_views_locked(app, &mut st, true);
+          let f = Self::reclaim_idle_background_views_locked(app, &self.popup_registry, &mut st, true);
           (f, st.warm_pool.len())
         };
         if freed > 0 {
@@ -1893,7 +2168,7 @@ impl AppManager {
             imported_cookies = parsed;
           }
           if needs_recreate {
-            Self::close_account_view_locked(app, &mut st, &id);
+            Self::close_account_view_locked(app, &self.popup_registry, &mut st, &id);
           }
           st.notice = Some("已保存账号配置".into());
         }
@@ -1922,7 +2197,7 @@ impl AppManager {
         let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
         let prof_dir = {
           let mut st = self.inner.lock().await;
-          Self::close_account_view_locked(app, &mut st, &id);
+          Self::close_account_view_locked(app, &self.popup_registry, &mut st, &id);
           st.store.accounts.retain(|a| a.id != id);
           for g in &mut st.store.group_chats {
             g.members.retain(|m| !(m.kind == "muse" && m.id == id));
@@ -1939,7 +2214,12 @@ impl AppManager {
           st.notice = Some("已删除账号及其隔离数据目录".into());
           st.user_data_dir.join("profiles").join(&id)
         };
-        let _ = fs::remove_dir_all(prof_dir);
+        if let Err(e) = Self::remove_profile_dir(&prof_dir).await {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!(
+            "Akun sudah dihapus dari daftar, tetapi folder profilnya gagal dihapus ({e}). Folder profiles/{id} masih ada; tutup aplikasi lalu hapus folder itu manual."
+          ));
+        }
         {
           let mut st = self.inner.lock().await;
           Self::apply_layout_locked(app, &mut st);
@@ -1973,7 +2253,7 @@ impl AppManager {
         let id = arg0.as_str().ok_or("缺少账号 ID")?.to_string();
         let prof_dir = {
           let mut st = self.inner.lock().await;
-          Self::close_account_view_locked(app, &mut st, &id);
+          Self::close_account_view_locked(app, &self.popup_registry, &mut st, &id);
           if let Some(a) = st.store.accounts.iter_mut().find(|a| a.id == id) {
             a.email = None;
             a.email_locked = false;
@@ -1988,7 +2268,12 @@ impl AppManager {
           st.notice = Some("已清理该账号会话，请重新登录".into());
           st.user_data_dir.join("profiles").join(&id)
         };
-        let _ = fs::remove_dir_all(&prof_dir);
+        if let Err(e) = Self::remove_profile_dir(&prof_dir).await {
+          let mut st = self.inner.lock().await;
+          st.notice = Some(format!(
+            "Folder profil gagal dihapus ({e}), jadi sesi akun ini mungkin belum bersih. Tutup aplikasi, hapus folder profiles/{id} manual, lalu buka lagi."
+          ));
+        }
         let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
         let _ = self.ensure_account_view(app, &id, is_fg).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -3499,7 +3784,7 @@ impl AppManager {
         }
       }
       for id in close_view_ids {
-        Self::close_account_view_locked(app, &mut st, &id);
+        Self::close_account_view_locked(app, &self.popup_registry, &mut st, &id);
       }
       for e in payload.external_agents {
         if !st.store.external_agents.iter().any(|x| x.id == e.id) {
