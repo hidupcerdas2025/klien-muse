@@ -113,6 +113,132 @@ pub const RUNTIME_INIT_JS: &str = r####"  (() => {
 
       const initHost = (location.hostname || '').toLowerCase();
       const isMuseHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+
+      // Save dari menu video/file chat: situs memakai File System Access
+      // (showSaveFilePicker) atau tautan unduhan blob target=_blank.
+      // Di WebView2 picker itu bisa ditolak diam-diam (izin
+      // FileSystemAccess bawaan tidak ada UI-nya), dan blob yang dibuka
+      // sebagai jendela baru tidak selalu ter-resolve di popup terpisah,
+      // jadi Save tidak pernah sampai ke handler unduhan aplikasi.
+      // Shim ini mengarahkan keduanya ke unduhan biasa di frame akun
+      // yang sama: handler on_download aplikasi yang menyimpan ke folder
+      // tujuan pilihan user, lengkap dengan pill dan notice.
+      if (isMuseHost && !window.__museSaveShimInstalled) {
+        window.__museSaveShimInstalled = true;
+        const triggerDownload = (href, name) => {
+          const a = document.createElement('a');
+          a.href = href;
+          if (name) a.download = name;
+          a.rel = 'noopener';
+          a.style.display = 'none';
+          document.documentElement.appendChild(a);
+          a.click();
+          setTimeout(() => { try { a.remove(); } catch (_) {} }, 4000);
+        };
+        const saveBlob = (blob, name) => {
+          const url = URL.createObjectURL(blob);
+          triggerDownload(url, name || 'muse-file');
+          setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 60000);
+        };
+        const saveNotice = (msg) => {
+          try {
+            const el = document.createElement('div');
+            el.textContent = msg;
+            Object.assign(el.style, {
+              position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
+              zIndex: '2147483647', pointerEvents: 'none', maxWidth: '80vw',
+              background: 'rgba(18,22,34,0.95)', color: '#f3f4f6', borderRadius: '10px',
+              padding: '10px 14px', fontSize: '13px',
+              fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+              boxShadow: '0 10px 30px rgba(0,0,0,0.4)'
+            });
+            document.documentElement.appendChild(el);
+            setTimeout(() => { try { el.remove(); } catch (_) {} }, 6000);
+          } catch (_) {}
+        };
+        window.__museSaveBlob = saveBlob;
+        // showSaveFilePicker -> handle palsu yang menampung tulisan lalu
+        // mengunduhnya lewat handler aplikasi saat close(). Nama dan
+        // tipe dari options situs dipertahankan.
+        try {
+          const nativePicker = typeof window.showSaveFilePicker === 'function'
+            ? window.showSaveFilePicker.bind(window) : null;
+          window.__museNativeSavePicker = nativePicker;
+          window.showSaveFilePicker = async (options) => {
+            const opts = options || {};
+            const name = String(opts.suggestedName || 'muse-file');
+            let mime = '';
+            try {
+              const accept = opts.types && opts.types[0] && opts.types[0].accept;
+              if (accept) mime = Object.keys(accept)[0] || '';
+            } catch (_) {}
+            const parts = [];
+            let closed = false;
+            const writable = {
+              write: async (chunk) => {
+                if (closed) throw new Error('writable closed');
+                const data = chunk && typeof chunk === 'object' && 'type' in chunk && chunk.type === 'write'
+                  ? chunk.data : chunk;
+                if (data !== undefined && data !== null) parts.push(data);
+              },
+              seek: async () => {},
+              truncate: async () => { parts.length = 0; },
+              abort: async () => { closed = true; parts.length = 0; },
+              close: async () => {
+                if (closed) return;
+                closed = true;
+                try {
+                  saveBlob(new Blob(parts, mime ? { type: mime } : undefined), name);
+                } catch (err) {
+                  saveNotice('Save gagal: ' + String(err && err.message || err));
+                  throw err;
+                }
+              }
+            };
+            return {
+              kind: 'file',
+              name,
+              createWritable: async () => writable,
+              getFile: async () => new File(parts, name, mime ? { type: mime } : undefined),
+              queryPermission: async () => 'granted',
+              requestPermission: async () => 'granted',
+              isSameEntry: async () => false
+            };
+          };
+        } catch (_) {}
+        // Tautan unduhan blob/data yang membuka jendela baru: unduh di
+        // frame ini saja, blob-nya hanya valid di origin/frame pembuat.
+        document.addEventListener('click', (ev) => {
+          try {
+            const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+            if (!a) return;
+            const href = a.href || '';
+            const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
+            if (!isBlobData) return;
+            if (a.hasAttribute('download') || a.target === '_blank') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              triggerDownload(href, a.getAttribute('download') || '');
+            }
+          } catch (_) {}
+        }, true);
+        // window.open(blob:/data:) dari menu Save diperlakukan sama;
+        // URL https (connect/OAuth) tidak disentuh.
+        try {
+          const origOpen = window.open.bind(window);
+          window.open = function (url, target, features) {
+            try {
+              const u = String(url || '');
+              if (u.startsWith('blob:') || u.startsWith('data:')) {
+                triggerDownload(u, '');
+                return null;
+              }
+            } catch (_) {}
+            return origOpen(url, target, features);
+          };
+        } catch (_) {}
+      }
+
       const origFetch = window.fetch;
       const authCheck = window.__museAuthCheck || { status: 'unknown', reason: '', checkedAt: 0, inflight: false };
       window.__museAuthCheck = authCheck;

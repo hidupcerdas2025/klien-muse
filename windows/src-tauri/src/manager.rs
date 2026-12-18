@@ -381,7 +381,12 @@ fn media_permission_response(
   match kind {
     PermissionKind::Autoplay
     | PermissionKind::MediaKeySystemAccess
-    | PermissionKind::AutomaticDownloads => PermissionResponse::Allow,
+    | PermissionKind::AutomaticDownloads
+    // Save dari menu video/file chat memakai File System Access
+    // (showSaveFilePicker); izin bawaan WebView2 tidak punya UI
+    // persetujuan sehingga picker ditolak diam-diam dan Save gagal
+    // tanpa pemberitahuan. Picker tetap memilih berkas oleh user.
+    | PermissionKind::FileSystemAccess => PermissionResponse::Allow,
     _ => PermissionResponse::Default,
   }
 }
