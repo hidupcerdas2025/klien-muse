@@ -3527,6 +3527,15 @@ function render(): void {
   const prevSidebarScroll = document.querySelector(".sidebar-body")?.scrollTop ?? 0;
   const prevStageScroll = document.querySelector(".stage-body")?.scrollTop ?? 0;
   const prevModalScroll = document.querySelector(".modal-body")?.scrollTop ?? 0;
+  const prevActive = document.activeElement as
+    | (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)
+    | null;
+  const prevActiveId =
+    prevActive && "id" in prevActive && prevActive.id ? prevActive.id : "";
+  const prevSelStart =
+    prevActive && "selectionStart" in prevActive ? prevActive.selectionStart : null;
+  const prevSelEnd =
+    prevActive && "selectionEnd" in prevActive ? prevActive.selectionEnd : null;
 
   let stageHtml = "";
   if (miniMode) stageHtml = `<main class="stage"></main>`;
@@ -3577,6 +3586,36 @@ function render(): void {
   if (nextModal && prevModalScroll > 0) nextModal.scrollTop = prevModalScroll;
   const feed = document.getElementById("chat-feed");
   if (feed) feed.scrollTop = feed.scrollHeight;
+  // Pulihkan fokus + posisi kursor kolom yang sedang diketik (mis. link/
+  // instruksi Drive Bersama) dan tegaskan lagi posisi scroll sesudah
+  // paint, supaya render ulang tidak terasa mengunci halaman.
+  if (prevActiveId) {
+    const el = document.getElementById(prevActiveId) as
+      | (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)
+      | null;
+    if (el && document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+      if (
+        prevSelStart !== null &&
+        prevSelEnd !== null &&
+        "setSelectionRange" in el
+      ) {
+        try {
+          el.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {
+          // select/number inputs may reject selection ranges
+        }
+      }
+    }
+  }
+  if (prevStageScroll > 0) {
+    requestAnimationFrame(() => {
+      const stage = document.querySelector(".stage-body");
+      if (stage && Math.abs(stage.scrollTop - prevStageScroll) > 1) {
+        stage.scrollTop = prevStageScroll;
+      }
+    });
+  }
 }
 
 // ------------------------------------------------------------------ Event Binding
@@ -5597,6 +5636,29 @@ async function init(): Promise<void> {
     }
     const prevSnap = snapshot;
     snapshot = next;
+    // Halaman Pengaturan: snapshot latar (probe akun/kuota tiap beberapa
+    // detik) jangan me-render ulang seluruh DOM selama isi pengaturan
+    // tidak berubah. Render ulang mengganti .stage-body di tengah scroll/
+    // ketik sehingga scroll terasa stuck/melompat balik dan fokus hilang,
+    // walau posisi scroll coba dipulihkan. Sidebar boleh basi sesaat di
+    // halaman ini; begitu pindah tab snapshot terbaru dirender lagi.
+    if (
+      !modal &&
+      prevSnap &&
+      prevSnap.activeSection === "settings" &&
+      next.activeSection === "settings"
+    ) {
+      const settingsSame =
+        JSON.stringify(prevSnap.settings ?? null) === JSON.stringify(next.settings ?? null) &&
+        JSON.stringify(prevSnap.siteAdapters ?? null) ===
+          JSON.stringify(next.siteAdapters ?? null) &&
+        JSON.stringify(prevSnap.plugins ?? null) === JSON.stringify(next.plugins ?? null) &&
+        (prevSnap.notice ?? null) === (next.notice ?? null) &&
+        prevSnap.appVersion === next.appVersion &&
+        prevSnap.userDataDir === next.userDataDir &&
+        prevSnap.skillsDir === next.skillsDir;
+      if (settingsSame) return;
+    }
     // Never interrupt an active modal with unrelated background account/quota snapshots
     if (modal && modal.kind !== "update" && modal.kind !== "downloads") {
       if (modal.kind === "relay") {
