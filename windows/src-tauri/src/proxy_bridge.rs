@@ -19,8 +19,9 @@
 // pembuatan webview — akun berproxy tidak boleh diam-diam jalan tanpa proxy.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,18 @@ use tokio::sync::Notify;
 use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Log diagnostik jembatan ke %TEMP%\muse-switcher-bridge.log (Windows) /
+// $TMPDIR (lainnya). Hanya metode, host:port tujuan, hasil, byte, durasi —
+// tanpa kredensial proxy dan tanpa isi lalu lintas. Dipakai membuktikan
+// apakah koneksi WebSocket (CONNECT ke host wss) benar-benar lewat dan
+// tahan lama saat kirim chat tidak bereaksi.
+fn bridge_log(line: String) {
+  let path = std::env::temp_dir().join("muse-switcher-bridge.log");
+  if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let _ = writeln!(f, "{line}");
+  }
+}
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -245,17 +258,32 @@ async fn handle_client(
     let Some((host, port)) = split_host_port(&target, 443) else {
       return reply_error(&mut client, "400 Bad Request").await;
     };
+    let started = Instant::now();
     let mut remote = match connect_upstream(&upstream, &host, port).await {
       Ok(s) => s,
-      Err(_) => return reply_error(&mut client, "502 Bad Gateway").await,
+      Err(e) => {
+        bridge_log(format!("CONNECT {host}:{port} GAGAL upstream: {e}"));
+        return reply_error(&mut client, "502 Bad Gateway").await;
+      }
     };
+    // Frame WebSocket kecil-kecil: matikan Nagle di kedua sisi supaya
+    // tidak tertahan delayed-ACK (gejala: halaman termuat, kirim chat
+    // tidak bereaksi karena koneksi wss tidak pernah sehat).
+    let _ = client.set_nodelay(true);
+    let _ = remote.set_nodelay(true);
     client
-      .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+      .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Connection: keep-alive\r\n\r\n")
       .await?;
     if !rest.is_empty() {
       remote.write_all(&rest).await?;
     }
-    relay(&mut client, &mut remote, &signal).await
+    let res = relay(&mut client, &mut remote, &signal).await;
+    bridge_log(format!(
+      "CONNECT {host}:{port} selesai {:?} hasil={}",
+      started.elapsed(),
+      if res.is_ok() { "ok" } else { "error" }
+    ));
+    res
   } else if target.starts_with("http://") || target.starts_with("https://") {
     // Permintaan HTTP biasa bentuk absolute-URI dari WebView.
     let Ok(url) = Url::parse(&target) else {
@@ -278,14 +306,30 @@ async fn handle_client(
       path.push('?');
       path.push_str(q);
     }
+    let is_upgrade = header_text
+      .lines()
+      .any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
+    let _ = client.set_nodelay(true);
+    let _ = remote.set_nodelay(true);
+    bridge_log(format!("{method} {host}:{port} upgrade={is_upgrade}"));
     let mut out = format!("{method} {path} {version}\r\n");
     for line in header_text.lines().skip(1) {
       let lower = line.to_ascii_lowercase();
       if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
         continue;
       }
+      // Satu permintaan per tunnel untuk HTTP biasa: tanpa ini WebView
+      // memakai ulang koneksi dan mengirim permintaan absolute-URI
+      // berikutnya langsung ke origin, yang bisa menggantung. Upgrade
+      // WebSocket dikecualikan (header Connection: Upgrade wajib utuh).
+      if !is_upgrade && lower.starts_with("connection:") {
+        continue;
+      }
       out.push_str(line);
       out.push_str("\r\n");
+    }
+    if !is_upgrade {
+      out.push_str("Connection: close\r\n");
     }
     out.push_str("\r\n");
     remote.write_all(out.as_bytes()).await?;
