@@ -188,15 +188,19 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       // shim kini (a) menginstrumentasi fetch/XHR/window.open/anchor/
       // createObjectURL/error sesudah klik Save, dan (b) memasang
       // watchdog: bila dalam beberapa detik tidak ada jalur unduhan
-      // yang terpicu, shim mengunduh sendiri media yang sedang tampil
-      // (elemen video terbesar yang terlihat saat Save diklik, atau
-      // blob video yang dibuat situs sesudah klik). SEMUA jalur ini
+      // yang terpicu, shim mengunduh sendiri media yang terkait klik
+      // More/Save (lihat pickCandidateMedia; avatar dikecualikan dan
+      // kandidat tidak yakin tidak diunduh), atau blob video yang
+      // dibuat situs sesudah klik. SEMUA jalur ini
       // berjalan di webview akun yang sama sehingga tetap keluar lewat
       // proxy/jembatan akun itu; bila gagal, berhenti dengan notice —
       // tidak pernah ada fallback koneksi langsung/IP rumah.
       let lastSaveClickAt = 0;
       let savePathwayAt = 0;
       let candidateMediaUrl = '';
+      let candidateMediaKind = '';
+      let candidateMediaAt = 0;
+      let candidateUncertain = false;
       let candidateBlob = null;
       let candidateBlobAt = 0;
       let saveInflight = 0;
@@ -209,7 +213,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       const markPathway = (what) => {
         if (inSaveWindow()) { savePathwayAt = Date.now(); slog('jalur unduhan terpicu: ' + what); }
       };
-      const fileNameFrom = (url, disposition) => {
+      const fileNameFrom = (url, disposition, fallbackName) => {
         try {
           const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition || '');
           if (m) return decodeURIComponent(m[1]);
@@ -218,7 +222,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           const base = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
           if (/\.[a-z0-9]{2,5}$/i.test(base)) return base;
         } catch (_) {}
-        return 'muse-video.mp4';
+        return fallbackName || 'muse-video.mp4';
       };
       const triggerDownload = (href, name) => {
         // Atribut download SELALU dipasang: tanpa itu klik anchor blob
@@ -270,6 +274,97 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         } catch (_) {}
       };
       window.__museSaveBlob = saveBlob;
+      // Pemilihan kandidat media watchdog. Putaran sebelumnya memilih
+      // video terlihat terbesar di halaman dan salah sasaran ke video
+      // avatar (video pesan chat bisa berupa thumbnail, satu-satunya
+      // elemen <video> yang ada justru avatar animasi kecil). Sekarang
+      // kandidat dinilai dari kedekatan dengan klik More/Save dan
+      // konteks DOM-nya; avatar/profil dikecualikan; bila tidak yakin,
+      // watchdog TIDAK mengunduh apa pun (gagal bersuara + log),
+      // daripada menyimpan berkas yang salah ke folder tujuan.
+      const pickCandidateMedia = (clickEl, ev, label) => {
+        const px = ev && typeof ev.clientX === 'number' ? ev.clientX : -1;
+        const py = ev && typeof ev.clientY === 'number' ? ev.clientY : -1;
+        const vw = window.innerWidth || 0;
+        const vh = window.innerHeight || 0;
+        // Leluhur klik dari terdekat: media di dalam wadah pesan yang
+        // sama dengan tombol More adalah kandidat terkuat.
+        const ancestors = [];
+        let node = clickEl;
+        for (let i = 0; node && i < 10; i++) { ancestors.push(node); node = node.parentElement; }
+        const srcCount = {};
+        const els = Array.from(document.querySelectorAll('video, img'));
+        els.forEach((m) => {
+          const src = m.currentSrc || m.src || '';
+          if (src) srcCount[src] = (srcCount[src] || 0) + 1;
+        });
+        const scored = [];
+        els.forEach((m) => {
+          const kind = m.tagName === 'VIDEO' ? 'video' : 'img';
+          const src = m.currentSrc || m.src || '';
+          if (!src) return;
+          const r = m.getBoundingClientRect();
+          const w = Math.round(r.width); const h = Math.round(r.height);
+          if (w < 8 || h < 8) return;
+          // Irisan dengan viewport: media di luar layar tidak dihitung
+          // "terlihat" (video pesan lama di atas lipatan scroll).
+          const visW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+          const visH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+          const visArea = visW * visH;
+          const dx = px < 0 ? 9999 : Math.max(r.left - px, 0, px - r.right);
+          const dy = py < 0 ? 9999 : Math.max(r.top - py, 0, py - r.bottom);
+          const dist = Math.round(Math.hypot(dx, dy));
+          const hint = String(m.getAttribute('alt') || '') + ' '
+            + String(m.getAttribute('aria-label') || '') + ' '
+            + String(m.className || '');
+          let exclude = '';
+          if (w <= 96 && h <= 96) exclude = 'kecil-avatar';
+          else if (w < 110 || h < 110) exclude = 'terlalu-kecil';
+          else if (/avatar|profile|profil/i.test(hint)) exclude = 'label-avatar';
+          else if (m.closest && m.closest('header, nav, aside, [role="banner"]')
+            && !(document.fullscreenElement && document.fullscreenElement.contains(m))) {
+            exclude = 'header-sidebar';
+          } else if (srcCount[src] > 2 && w <= 160 && h <= 160) exclude = 'berulang-kecil';
+          else if (visArea < (w * h) * 0.35) exclude = 'di-luar-viewport';
+          let ancestorDepth = -1;
+          for (let i = 0; i < ancestors.length; i++) {
+            if (ancestors[i].contains && ancestors[i].contains(m)) { ancestorDepth = i; break; }
+          }
+          const coversViewport = vw > 0 && vh > 0 && visArea > vw * vh * 0.45;
+          let score = Math.log10(Math.max(visArea, 1)) * 10;
+          if (kind === 'video') score += 6;
+          if (coversViewport) score += 40;
+          if (ancestorDepth >= 0) score += Math.max(0, 30 - ancestorDepth * 4);
+          score -= Math.min(dist, 1200) / 12;
+          scored.push({ kind, src, w, h, x: Math.round(r.left), y: Math.round(r.top),
+            dist, ancestorDepth, coversViewport, exclude, score: Math.round(score * 10) / 10 });
+        });
+        scored.sort((a, b) => (b.score - a.score));
+        const usable = scored.filter((c) => !c.exclude);
+        const top = usable[0] || null;
+        // Yakin hanya bila kandidat terkait klik: di dalam wadah yang
+        // sama, menutupi viewport (penampil layar penuh), atau dekat
+        // dengan titik klik. Selain itu jangan menebak.
+        const confident = Boolean(top && (top.coversViewport
+          || top.ancestorDepth >= 0 || top.dist <= 320));
+        const desc = scored.slice(0, 5).map((c) => c.kind + ' ' + c.w + 'x' + c.h
+          + '@' + c.x + ',' + c.y + ' dist=' + c.dist + ' anc=' + c.ancestorDepth
+          + ' skor=' + c.score + (c.exclude ? ' kecualikan=' + c.exclude : '')
+          + ' ' + schemeHost(c.src)).join(' | ');
+        slog('kandidat media (' + label + ') yakin=' + confident + ': ' + (desc || 'tidak ada'));
+        if (confident) {
+          candidateMediaUrl = top.src;
+          candidateMediaKind = top.kind;
+          candidateMediaAt = Date.now();
+          candidateUncertain = false;
+        } else {
+          candidateMediaUrl = '';
+          candidateMediaKind = '';
+          candidateMediaAt = Date.now();
+          candidateUncertain = true;
+        }
+        return confident;
+      };
       // Catat klik Save/Download/More options apa adanya (tanpa
       // mencegahnya) supaya log membuktikan apakah klik user sampai
       // ke halaman dan apakah tombolnya dinonaktifkan situs.
@@ -287,28 +382,18 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
               + Boolean(el.disabled) + ' ariaDisabled='
               + String(el.getAttribute('aria-disabled'))
               + ' cursor=' + cursor);
-            // Kandidat media: video terlihat terbesar (penampil layar
-            // penuh / pesan chat), cadangan gambar terlihat terbesar.
-            try {
-              let best = null; let bestArea = 0;
-              document.querySelectorAll('video').forEach((v) => {
-                const r = v.getBoundingClientRect();
-                const area = r.width * r.height;
-                const src = v.currentSrc || v.src || '';
-                if (src && area > bestArea) { bestArea = area; best = src; }
-              });
-              if (!best) document.querySelectorAll('img').forEach((im) => {
-                const r = im.getBoundingClientRect();
-                const area = r.width * r.height;
-                if (im.src && area > bestArea) { bestArea = area; best = im.src; }
-              });
-              if (best) {
-                candidateMediaUrl = best;
-                slog('kandidat media ' + schemeHost(best));
-              } else {
-                slog('kandidat media tidak ditemukan');
-              }
-            } catch (_) {}
+            // Kandidat media terkait klik ini. Kandidat dari klik More
+            // dipertahankan untuk Save berikutnya (menu Save bisa berupa
+            // portal yang jauh dari media pesan); Save tanpa More yang
+            // baru memilih kandidat dari titik klik Save itu sendiri.
+            const isSaveLabel = /^save$|download|simpan|unduh/i.test(label);
+            if (isSaveLabel && candidateMediaUrl && !candidateUncertain
+              && Date.now() - candidateMediaAt < 60000) {
+              slog('kandidat media memakai pilihan klik More sebelumnya: '
+                + candidateMediaKind + ' ' + schemeHost(candidateMediaUrl));
+            } else {
+              pickCandidateMedia(el, ev, label);
+            }
             if (/^save$|download|simpan|unduh/i.test(label)) {
               lastSaveClickAt = Date.now();
               savePathwayAt = 0;
@@ -326,13 +411,22 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                 slog('watchdog: tidak ada jalur unduhan situs, shim mengunduh sendiri');
                 (async () => {
                   try {
-                    if (candidateBlob && candidateBlobAt >= clickedAt) {
+                    if (candidateBlob && candidateBlobAt >= clickedAt
+                      && (!candidateBlob.type || /video|octet-stream/i.test(candidateBlob.type))
+                      && candidateBlob.size > 20000) {
                       saveBlob(candidateBlob, 'muse-video.mp4');
                       return;
                     }
-                    if (!candidateMediaUrl) throw new Error('media tidak ditemukan di halaman');
+                    if (!candidateMediaUrl) {
+                      throw new Error(candidateUncertain
+                        ? 'media yang mau disimpan tidak yakin (kandidat tercatat di log), '
+                          + 'unduhan dibatalkan agar tidak menyimpan berkas yang salah'
+                        : 'media tidak ditemukan di halaman');
+                    }
+                    const fallbackName = candidateMediaKind === 'img'
+                      ? 'muse-image.jpg' : 'muse-video.mp4';
                     if (candidateMediaUrl.startsWith('blob:') || candidateMediaUrl.startsWith('data:')) {
-                      triggerDownload(candidateMediaUrl, 'muse-video.mp4');
+                      triggerDownload(candidateMediaUrl, fallbackName);
                       return;
                     }
                     // Fetch di webview akun ini: keluar lewat
@@ -346,7 +440,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                       + ' disposition=' + Boolean(cd));
                     if (!resp.ok) throw new Error('HTTP ' + resp.status);
                     const blob = await resp.blob();
-                    saveBlob(blob, fileNameFrom(candidateMediaUrl, cd));
+                    saveBlob(blob, fileNameFrom(candidateMediaUrl, cd, fallbackName));
                   } catch (err) {
                     saveNotice('Save gagal: ' + String(err && err.message || err)
                       + '. Unduhan dihentikan, tidak dialihkan ke koneksi langsung.');
