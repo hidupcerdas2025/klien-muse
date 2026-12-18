@@ -356,6 +356,7 @@ type ModalState =
       diagnosticMobileIdentity: boolean;
       cookieText: string;
       proxyTestMsg: string;
+      timezoneMsg: string;
     }
   | {
       kind: "quick_prompts";
@@ -605,6 +606,76 @@ function maybeAutoPromptUpdate(snap: ManagerSnapshot | null): void {
   if (autoPromptedUpdateVer === ver || getDismissedUpdateVersion() === ver) return;
   autoPromptedUpdateVer = ver;
   void openModal({ kind: "update" });
+}
+
+
+// Normalisasi timezone ejaan Indonesia ke IANA (Asia/Singapura ->
+// Asia/Singapore, Asia/Tokio -> Asia/Tokyo). Log live 2026-12-18:
+// ejaan Indonesia ditolak Intl dan patch timezone tidak dipasang.
+// Backend menormalisasi ulang; di sini supaya form bisa menunjukkan
+// koreksinya dan menolak yang tetap tidak valid sebelum simpan.
+const TZ_ALIAS: Record<string, string> = {
+  singapura: "Singapore", tokio: "Tokyo", jepang: "Tokyo",
+  hongkong: "Hong_Kong", hong_kong: "Hong_Kong", peking: "Shanghai",
+  beijing: "Shanghai", hanoi: "Ho_Chi_Minh", saigon: "Ho_Chi_Minh",
+  rangoon: "Yangon", dacca: "Dhaka", calcutta: "Kolkata",
+  bombay: "Kolkata", mumbai: "Kolkata", delhi: "Kolkata",
+  moskow: "Moscow", roma: "Rome", wina: "Vienna", praha: "Prague",
+  warsawa: "Warsaw", athena: "Athens", lisboa: "Lisbon",
+  kopenhagen: "Copenhagen", brussel: "Brussels", kairo: "Cairo",
+  new_york: "New_York", los_angeles: "Los_Angeles",
+  kuala_lumpur: "Kuala_Lumpur", ho_chi_minh: "Ho_Chi_Minh",
+  sao_paulo: "Sao_Paulo", buenos_aires: "Buenos_Aires",
+  mexico_city: "Mexico_City",
+};
+const TZ_REGION_ALIAS: Record<string, string> = {
+  eropa: "Europe", amerika: "America", afrika: "Africa",
+  pasifik: "Pacific", atlantik: "Atlantic", asia: "Asia",
+  europe: "Europe", america: "America", africa: "Africa",
+  australia: "Australia", pacific: "Pacific", atlantic: "Atlantic",
+  indian: "Indian", antarctica: "Antarctica", arctic: "Arctic", etc: "Etc",
+};
+const TZ_BARE: Record<string, string> = {
+  singapura: "Asia/Singapore", singapore: "Asia/Singapore",
+  tokio: "Asia/Tokyo", tokyo: "Asia/Tokyo", jepang: "Asia/Tokyo",
+  jakarta: "Asia/Jakarta", makassar: "Asia/Makassar",
+  jayapura: "Asia/Jayapura", bangkok: "Asia/Bangkok",
+  kuala_lumpur: "Asia/Kuala_Lumpur", hongkong: "Asia/Hong_Kong",
+  hong_kong: "Asia/Hong_Kong", seoul: "Asia/Seoul",
+  shanghai: "Asia/Shanghai", taipei: "Asia/Taipei",
+  manila: "Asia/Manila", dubai: "Asia/Dubai", karachi: "Asia/Karachi",
+  kolkata: "Asia/Kolkata", dhaka: "Asia/Dhaka",
+  london: "Europe/London", paris: "Europe/Paris",
+  berlin: "Europe/Berlin", moskow: "Europe/Moscow",
+  moscow: "Europe/Moscow", sydney: "Australia/Sydney",
+  perth: "Australia/Perth", auckland: "Pacific/Auckland",
+  new_york: "America/New_York", los_angeles: "America/Los_Angeles",
+  utc: "UTC", gmt: "GMT",
+};
+function normalizeTimezoneInput(raw: string): { value: string; corrected: boolean } | { error: string } {
+  const input = raw.trim();
+  if (!input) return { value: "", corrected: false };
+  const cleaned = input.replace(/\s+/g, "_");
+  const lower = cleaned.toLowerCase();
+  let normalized = TZ_BARE[lower] || "";
+  if (!normalized) {
+    normalized = cleaned.split("/").map((part, i) => {
+      const low = part.toLowerCase();
+      if (i === 0 && TZ_REGION_ALIAS[low]) return TZ_REGION_ALIAS[low];
+      if (TZ_ALIAS[low]) return TZ_ALIAS[low];
+      return low.split("_").map((w) => w ? w[0].toUpperCase() + w.slice(1) : w).join("_");
+    }).join("/");
+  }
+  try {
+    const resolved = new Intl.DateTimeFormat(undefined, { timeZone: normalized })
+      .resolvedOptions().timeZone;
+    return { value: resolved || normalized, corrected: (resolved || normalized) !== input };
+  } catch (_) {
+    return { error: tri(
+      "时区不认识，请用 IANA 名称，如 Asia/Singapore、Asia/Tokyo、Asia/Jakarta。",
+      "Unknown timezone. Use an IANA name, e.g. Asia/Singapore, Asia/Tokyo, Asia/Jakarta.",
+      "Timezone tidak dikenal. Pakai nama IANA, misalnya Asia/Singapore, Asia/Tokyo, Asia/Jakarta.") };
+  }
 }
 
 function esc(s: unknown): string {
@@ -2607,7 +2678,8 @@ function renderModal(): string {
             </div>
             <div class="field">
               <label>自定义时区（选填，如 America/Los_Angeles、Asia/Shanghai）</label>
-              <input id="m-acc-tz" class="input" placeholder="留空跟随系统时区" value="${esc(modal.timezone)}" />
+              <input id="m-acc-tz" class="input" placeholder="Asia/Singapore / Asia/Tokyo / Asia/Jakarta" value="${esc(modal.timezone)}" />
+              ${modal.timezoneMsg ? `<div class="hint-text">${esc(modal.timezoneMsg)}</div>` : ""}
             </div>
             <div class="field">
               <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer">
@@ -3423,6 +3495,7 @@ function openAddAccountModal(): Promise<void> {
     diagnosticMobileIdentity: false,
     cookieText: "",
     proxyTestMsg: "",
+    timezoneMsg: "",
   });
 }
 
@@ -3901,6 +3974,7 @@ function bindEvents(): void {
         diagnosticMobileIdentity: Boolean(acc.diagnosticMobileIdentity),
         cookieText: "",
         proxyTestMsg: "",
+    timezoneMsg: "",
       });
     };
   });
@@ -4888,6 +4962,25 @@ function bindEvents(): void {
       const diagnosticBareWebview = Boolean((document.getElementById("m-acc-diag-bare") as HTMLInputElement)?.checked);
       const diagnosticMobileIdentity = Boolean((document.getElementById("m-acc-diag-mobile") as HTMLInputElement)?.checked);
       const cookieText = (document.getElementById("m-acc-cookie") as HTMLTextAreaElement)?.value || "";
+      const tzNorm = normalizeTimezoneInput(timezone);
+      if ("error" in tzNorm) {
+        m.timezone = timezone;
+        m.timezoneMsg = tzNorm.error;
+        render();
+        showToast(tzNorm.error, true);
+        return;
+      }
+      const timezoneFinal = tzNorm.value;
+      if (tzNorm.corrected) {
+        m.timezone = timezoneFinal;
+        m.timezoneMsg = tri(
+          `时区已更正为 ${timezoneFinal}`,
+          `Timezone corrected to ${timezoneFinal}`,
+          `Timezone dikoreksi menjadi ${timezoneFinal}`);
+        showToast(m.timezoneMsg);
+      } else {
+        m.timezoneMsg = "";
+      }
       void runAction(async () => {
         if (m.editingId) {
           await api.updateAccount({
@@ -4897,13 +4990,13 @@ function bindEvents(): void {
             note,
             tags,
             proxyUrl: proxyUrl || null,
-            timezone: timezone || null,
+            timezone: timezoneFinal || null,
             diagnosticBareWebview,
             diagnosticMobileIdentity,
             cookieText: cookieText || undefined,
           });
         } else {
-          await api.createAccount({ alias, note, tags, proxyUrl, timezone, diagnosticBareWebview, diagnosticMobileIdentity, cookieText });
+          await api.createAccount({ alias, note, tags, proxyUrl, timezone: timezoneFinal, diagnosticBareWebview, diagnosticMobileIdentity, cookieText });
         }
         await openModal(null);
       });

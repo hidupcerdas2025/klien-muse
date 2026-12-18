@@ -402,6 +402,9 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
       // tidak pernah ada fallback koneksi langsung/IP rumah.
       let lastSaveClickAt = 0;
       let savePathwayAt = 0;
+      let sitePathwayAt = 0;
+      let siteLargeBlobAt = 0;
+      let saveWaitEl = null;
       let candidateMediaUrl = '';
       let candidateMediaKind = '';
       let candidateMediaAt = 0;
@@ -449,9 +452,17 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         try { const x = new URL(String(u || ''), location.href); return x.protocol + '//' + (x.hostname || ''); }
         catch (_) { return String(u || '').split(':')[0] + ':'; }
       };
-      const inSaveWindow = () => lastSaveClickAt > 0 && (Date.now() - lastSaveClickAt) < 20000;
-      const markPathway = (what) => {
-        if (inSaveWindow()) { savePathwayAt = Date.now(); slog('jalur unduhan terpicu: ' + what); }
+      const inSaveWindow = () => lastSaveClickAt > 0 && (Date.now() - lastSaveClickAt) < 45000;
+      const markPathway = (what, fromSite) => {
+        if (!inSaveWindow()) return;
+        savePathwayAt = Date.now();
+        // Jalur SITUS (anchor/picker/share/blob besar situs) membatalkan
+        // watchdog + notice gagal; triggerDownload shim sendiri bukan.
+        if (fromSite !== false) {
+          sitePathwayAt = Date.now();
+          if (saveWaitEl) { try { saveWaitEl.remove(); } catch (_) {} saveWaitEl = null; }
+        }
+        slog('jalur unduhan terpicu: ' + what);
       };
       const fileNameFrom = (url, disposition, fallbackName) => {
         try {
@@ -493,7 +504,7 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
         a.dataset.museSaveShim = '1';
         a.style.display = 'none';
         (document.body || document.documentElement).appendChild(a);
-        markPathway('triggerDownload');
+        markPathway('triggerDownload', false);
         slog('triggerDownload skema=' + String(href).split(':')[0]
           + ' nama=' + a.download);
         a.click();
@@ -530,6 +541,26 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
           (document.body || document.documentElement).appendChild(el);
           setTimeout(() => { try { el.remove(); } catch (_) {} }, 6000);
         } catch (_) {}
+      };
+      const showSaveWaiting = () => {
+        try {
+          if (saveWaitEl) return;
+          const el = document.createElement('div');
+          el.textContent = 'Menunggu unduhan dari situs\u2026';
+          Object.assign(el.style, {
+            position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)',
+            zIndex: '2147483647', pointerEvents: 'none', maxWidth: '80vw',
+            background: 'rgba(18,22,34,0.95)', color: '#f3f4f6', borderRadius: '10px',
+            padding: '10px 14px', fontSize: '13px',
+            fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+            boxShadow: '0 10px 30px rgba(0,0,0,0.4)'
+          });
+          (document.body || document.documentElement).appendChild(el);
+          saveWaitEl = el;
+        } catch (_) {}
+      };
+      const hideSaveWaiting = () => {
+        if (saveWaitEl) { try { saveWaitEl.remove(); } catch (_) {} saveWaitEl = null; }
       };
       window.__museSaveBlob = saveBlob;
       // Pemilihan kandidat media watchdog. Putaran sebelumnya memilih
@@ -1206,6 +1237,10 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (isSaveResponse && blob.size > 20000
               && (!candidateExpectVideo || /^video\/|octet-stream/i.test(blob.type || ct))) {
               candidateBlob = blob; candidateBlobAt = Date.now();
+              if (blob.size > 1000000 && /^video\//i.test(blob.type || ct)) {
+                siteLargeBlobAt = Date.now();
+                markPathway('blob video besar situs ukuran=' + blob.size);
+              }
             }
             return;
           }
@@ -1822,22 +1857,39 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             if (/^save$|download|simpan|unduh/i.test(label)) {
               lastSaveClickAt = Date.now();
               savePathwayAt = 0;
+              sitePathwayAt = 0;
+              siteLargeBlobAt = 0;
+              hideSaveWaiting();
               candidateBlob = null;
               saveResponseUrls = [];
               if (watchdogTimer) clearTimeout(watchdogTimer);
               const clickedAt = lastSaveClickAt;
               const check = () => {
                 if (clickedAt !== lastSaveClickAt) return;
-                if (savePathwayAt >= clickedAt) return;
-                if ((saveInflight > 0 || saveCapturePending > 0)
-                  && Date.now() - clickedAt < 15000) {
-                  slog('watchdog: permintaan situs masih berjalan, menunggu');
-                  watchdogTimer = setTimeout(check, 3000);
+                if (sitePathwayAt >= clickedAt) { hideSaveWaiting(); return; }
+                // Sabar: log 12:23 UTC Save situs baru mengunduh 12
+                // detik sesudah klik; watchdog lama menyerah di 3,5
+                // detik dengan notice gagal palsu. Tunggu jalur situs
+                // sampai 25 detik (blob besar/fetch berjalan: sampai
+                // 40 detik) sebelum shim mengunduh sendiri.
+                const elapsed = Date.now() - clickedAt;
+                const busy = saveInflight > 0 || saveCapturePending > 0
+                  || siteLargeBlobAt >= clickedAt;
+                const deadline = busy ? 40000 : 25000;
+                if (elapsed < deadline) {
+                  if (elapsed >= 3500) showSaveWaiting();
+                  slog('watchdog: menunggu jalur unduhan situs '
+                    + Math.round(elapsed / 1000) + 's/'
+                    + Math.round(deadline / 1000) + 's');
+                  watchdogTimer = setTimeout(check, 2500);
                   return;
                 }
+                hideSaveWaiting();
+                if (sitePathwayAt >= clickedAt) return;
                 slog('watchdog: tidak ada jalur unduhan situs, shim mengunduh sendiri');
                 (async () => {
                   try {
+                    if (sitePathwayAt >= clickedAt) return;
                     if (candidateBlob && candidateBlobAt >= clickedAt
                       && (!candidateBlob.type || /video|octet-stream/i.test(candidateBlob.type))
                       && candidateBlob.size > 20000) {
@@ -1953,6 +2005,12 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
                     saveBlob(blob, nameForType(
                       fileNameFrom(candidateMediaUrl, cd, fallbackName), ct, fallbackName));
                   } catch (err) {
+                    // Unduhan situs tiba belakangan: batalkan notice
+                    // gagal, jangan unduh dobel.
+                    if (sitePathwayAt >= clickedAt) {
+                      slog('watchdog: jalur situs tiba belakangan, notice gagal dibatalkan');
+                      return;
+                    }
                     saveNotice('Save gagal: ' + String(err && err.message || err)
                       + '. Unduhan dihentikan, tidak dialihkan ke koneksi langsung.');
                   }
@@ -2112,6 +2170,14 @@ pub const SAVE_SHIM_INIT_JS: &str = r####"  (() => {
             }
             if (inSaveWindow() && obj && typeof obj === 'object' && 'size' in obj) {
               slog('createObjectURL sesudah Save tipe=' + (obj.type || '') + ' ukuran=' + obj.size);
+              // Blob video besar sesudah Save adalah bukti situs sedang
+              // mengunduh sendiri (log 12:23 UTC: blob 18,7MB tiba 12
+              // detik sesudah Save, anchor menyusul): jangan diganggu,
+              // watchdog menunggu anchor situs, bukan unduh dobel.
+              if (obj.size > 1000000 && /^video\//i.test(String(obj.type || ''))) {
+                siteLargeBlobAt = Date.now();
+                markPathway('blob video besar situs ukuran=' + obj.size);
+              }
               const bt = String(obj.type || '');
               if (obj.size > 20000 && (candidateExpectVideo
                 ? (/^video\//i.test(bt) || /octet-stream/i.test(bt) || bt === '')
@@ -3429,15 +3495,63 @@ pub fn timezone_override_js(tz: &str) -> String {
         };
         if (!tz) { tzLog('timezone akun input=kosong ter-resolve='
           + Intl.DateTimeFormat().resolvedOptions().timeZone); return; }
+        // Ejaan Indonesia dinormalisasi ke IANA saat dipakai juga
+        // (akun lama tersimpan "Asia/Singapura"): log live
+        // 2026-12-18 Intl menolaknya dan patch tidak dipasang.
+        const tzInput = tz;
+        const TZ_ALIAS = { singapura: 'Singapore', tokio: 'Tokyo',
+          jepang: 'Tokyo', hongkong: 'Hong_Kong', hong_kong: 'Hong_Kong',
+          peking: 'Shanghai', beijing: 'Shanghai', hanoi: 'Ho_Chi_Minh',
+          saigon: 'Ho_Chi_Minh', rangoon: 'Yangon', dacca: 'Dhaka',
+          calcutta: 'Kolkata', bombay: 'Kolkata', mumbai: 'Kolkata',
+          delhi: 'Kolkata', moskow: 'Moscow', roma: 'Rome',
+          wina: 'Vienna', praha: 'Prague', warsawa: 'Warsaw',
+          athena: 'Athens', lisboa: 'Lisbon', kopenhagen: 'Copenhagen',
+          brussel: 'Brussels', kairo: 'Cairo', new_york: 'New_York',
+          los_angeles: 'Los_Angeles', kuala_lumpur: 'Kuala_Lumpur',
+          ho_chi_minh: 'Ho_Chi_Minh', sao_paulo: 'Sao_Paulo',
+          buenos_aires: 'Buenos_Aires', mexico_city: 'Mexico_City' };
+        const TZ_REGION = { eropa: 'Europe', amerika: 'America',
+          afrika: 'Africa', pasifik: 'Pacific', atlantik: 'Atlantic',
+          asia: 'Asia', europe: 'Europe', america: 'America',
+          africa: 'Africa', australia: 'Australia', pacific: 'Pacific',
+          atlantic: 'Atlantic', indian: 'Indian',
+          antarctica: 'Antarctica', arctic: 'Arctic', etc: 'Etc' };
+        const TZ_BARE = { singapura: 'Asia/Singapore',
+          singapore: 'Asia/Singapore', tokio: 'Asia/Tokyo',
+          tokyo: 'Asia/Tokyo', jepang: 'Asia/Tokyo',
+          jakarta: 'Asia/Jakarta', makassar: 'Asia/Makassar',
+          jayapura: 'Asia/Jayapura', bangkok: 'Asia/Bangkok',
+          kuala_lumpur: 'Asia/Kuala_Lumpur',
+          hongkong: 'Asia/Hong_Kong', hong_kong: 'Asia/Hong_Kong',
+          seoul: 'Asia/Seoul', shanghai: 'Asia/Shanghai',
+          taipei: 'Asia/Taipei', manila: 'Asia/Manila',
+          dubai: 'Asia/Dubai', karachi: 'Asia/Karachi',
+          kolkata: 'Asia/Kolkata', dhaka: 'Asia/Dhaka',
+          london: 'Europe/London', paris: 'Europe/Paris',
+          berlin: 'Europe/Berlin', moskow: 'Europe/Moscow',
+          moscow: 'Europe/Moscow', sydney: 'Australia/Sydney',
+          perth: 'Australia/Perth', auckland: 'Pacific/Auckland',
+          new_york: 'America/New_York',
+          los_angeles: 'America/Los_Angeles', utc: 'UTC', gmt: 'GMT' };
+        const tzClean = String(tz).trim().replace(/\s+/g, '_');
+        let tzNorm = TZ_BARE[tzClean.toLowerCase()] || tzClean.split('/')
+          .map((part, i) => {
+            const low = part.toLowerCase();
+            if (i === 0 && TZ_REGION[low]) return TZ_REGION[low];
+            if (TZ_ALIAS[low]) return TZ_ALIAS[low];
+            return low.split('_').map((w) => w
+              ? w[0].toUpperCase() + w.slice(1) : w).join('_');
+          }).join('/');
         const OrigDTF = Intl.DateTimeFormat;
-        try { new OrigDTF(undefined, { timeZone: tz }); } catch (_) {
-          tzLog('timezone akun input=' + tz + ' TIDAK VALID, patch tidak dipasang ter-resolve='
+        try { new OrigDTF(undefined, { timeZone: tzNorm }); } catch (_) {
+          tzLog('timezone akun input=' + tzInput + ' ternormalisasi=' + tzNorm + ' TIDAK VALID, patch tidak dipasang ter-resolve='
             + Intl.DateTimeFormat().resolvedOptions().timeZone);
           return;
         }
         const PatchedDTF = function(locales, options) {
           const nextOpts = Object.assign({}, options || {});
-          if (!nextOpts.timeZone) nextOpts.timeZone = tz;
+          if (!nextOpts.timeZone) nextOpts.timeZone = tzNorm;
           return new OrigDTF(locales, nextOpts);
         };
         PatchedDTF.prototype = OrigDTF.prototype;
@@ -3452,7 +3566,7 @@ pub fn timezone_override_js(tz: &str) -> String {
         // Asia/Tokyo. Offset dihitung dari Intl asli per tanggal
         // supaya DST zona tujuan tetap benar.
         const offsetFmt = new OrigDTF('en-US', {
-          timeZone: tz, hourCycle: 'h23',
+          timeZone: tzNorm, hourCycle: 'h23',
           year: 'numeric', month: '2-digit', day: '2-digit',
           hour: '2-digit', minute: '2-digit', second: '2-digit'
         });
@@ -3469,7 +3583,7 @@ pub fn timezone_override_js(tz: &str) -> String {
           try { return -tzOffsetMinutes(this); } catch (_) { return 0; }
         };
         if (window === window.top) {
-          tzLog('timezone akun input=' + tz + ' ter-resolve='
+          tzLog('timezone akun input=' + tzInput + ' ternormalisasi=' + tzNorm + ' ter-resolve='
             + Intl.DateTimeFormat().resolvedOptions().timeZone
             + ' offset=' + new Date().getTimezoneOffset());
         }
