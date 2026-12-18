@@ -3356,9 +3356,23 @@ pub fn timezone_override_js(tz: &str) -> String {
   r####"    (() => {
       try {
         const tz = __TZ__;
-        if (!tz) return;
+        const tzLog = (msg) => {
+          try {
+            const buf = window.__museSaveLog = window.__museSaveLog || [];
+            buf.push(new Date().toISOString() + ' ['
+              + (window === window.top ? 'top' : 'frame') + ' '
+              + location.protocol + '//' + (location.hostname || '')
+              + '] ' + msg);
+          } catch (_) {}
+        };
+        if (!tz) { tzLog('timezone akun input=kosong ter-resolve='
+          + Intl.DateTimeFormat().resolvedOptions().timeZone); return; }
         const OrigDTF = Intl.DateTimeFormat;
-        try { new OrigDTF(undefined, { timeZone: tz }); } catch (_) { return; }
+        try { new OrigDTF(undefined, { timeZone: tz }); } catch (_) {
+          tzLog('timezone akun input=' + tz + ' TIDAK VALID, patch tidak dipasang ter-resolve='
+            + Intl.DateTimeFormat().resolvedOptions().timeZone);
+          return;
+        }
         const PatchedDTF = function(locales, options) {
           const nextOpts = Object.assign({}, options || {});
           if (!nextOpts.timeZone) nextOpts.timeZone = tz;
@@ -3392,6 +3406,11 @@ pub fn timezone_override_js(tz: &str) -> String {
         Date.prototype.getTimezoneOffset = function() {
           try { return -tzOffsetMinutes(this); } catch (_) { return 0; }
         };
+        if (window === window.top) {
+          tzLog('timezone akun input=' + tz + ' ter-resolve='
+            + Intl.DateTimeFormat().resolvedOptions().timeZone
+            + ' offset=' + new Date().getTimezoneOffset());
+        }
       } catch (_) {}
     })();"####.replace("__TZ__", &tz_json)
 }
