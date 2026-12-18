@@ -562,8 +562,14 @@ fn open_account_popup(
   // Timezone akun dipasang SEBELUM shim Save: log kemampuan di shim
   // membaca Intl saat shim jalan, jadi urutan lama (timezone sesudah
   // shim) membuat log selalu menunjukkan timezone sistem PC.
+  // Wajib for_all_frames seperti identitas/shim: skrip main-frame-only
+  // terbukti tidak terpasang sebelum shim membaca Intl (log kemampuan
+  // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
+  // sedangkan skrip for_all_frames terbukti jalan berurutan.
   if let Some(tz) = timezone.as_deref().filter(|t| !t.trim().is_empty()) {
-    builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+    download_log(&format!("timezone akun input={} popup akun={account_id}", tz.trim()));
+    builder = builder
+      .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(tz.trim()));
   }
   builder = builder
   // Shim Save yang sama dengan webview akun: popup penampil/unduhan
@@ -1366,8 +1372,16 @@ impl AppManager {
     .initialization_script_for_all_frames(muse_scripts::IDENTITY_INIT_JS);
     // Timezone akun sebelum shim Save supaya log kemampuan dan situs
     // membaca timezone akun (mis. Asia/Tokyo), bukan sistem PC.
+    // Wajib for_all_frames seperti identitas/shim: skrip main-frame-only
+    // terbukti tidak terpasang sebelum shim membaca Intl (log kemampuan
+    // PR #37 tetap tz=Asia/Jakarta walau kolom akun Asia/Singapore),
+    // sedangkan skrip for_all_frames terbukti jalan berurutan.
     if let Some(tz) = acc.timezone.as_deref().filter(|s| !s.trim().is_empty()) {
-      builder = builder.initialization_script(&muse_scripts::timezone_override_js(tz));
+      download_log(&format!("timezone akun input={} akun={}", tz.trim(), acc.id));
+      builder = builder
+        .initialization_script_for_all_frames(&muse_scripts::timezone_override_js(tz.trim()));
+    } else {
+      download_log(&format!("timezone akun input=kosong akun={}", acc.id));
     }
     builder = builder
     .initialization_script(muse_scripts::BACKGROUND_RAF_INIT_JS)
